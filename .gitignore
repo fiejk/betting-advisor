@@ -1,0 +1,8 @@
+BETTING_ADVISOR_SOURCES.txt
+.env
+user_settings.json
+__pycache__/
+*.pyc
+.venv/
+*.log
+.vscode/

@@ -1,0 +1,5 @@
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+customtkinter==6.0.0
+python-dotenv==1.2.4
+requests==2.34.2
