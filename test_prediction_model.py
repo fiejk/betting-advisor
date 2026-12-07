@@ -1,4 +1,5 @@
 import os
+import sys
 import math
 import logging
 import logging.handlers
@@ -4394,6 +4395,10 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
             event_card.EventCardView._history_stats([]), (0, 0, 0)
         )
 
+    @unittest.skipIf(
+        sys.platform == "darwin" and os.environ.get("CI") == "true",
+        "Headless macOS runner has no WindowServer",
+    )
     def test_event_card_renders_team_history_in_both_themes(self):
         """Building a card with real history must not raise TclError.
 
@@ -4551,154 +4556,155 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
         menu.add_command.call_args.kwargs["command"]()
         app._toggle_favorite_match.assert_called_once_with(match)
 
-    def test_selected_market_stake_is_shown_as_percent_of_deposit(self):
+    _THEME_COLORS = {
+        "positive": "green",
+        "positive_badge": "green-tint",
+        "negative": "red",
+        "negative_badge": "red-tint",
+        "unpriced": "gray",
+        "unpriced_badge": "gray-tint",
+        "accent": "accent",
+        "warning": "amber",
+        "hero": "hero",
+        "hero_border": "hero-border",
+        "hero_text": "hero-text",
+        "table": "table",
+        "border": "border",
+        "card": "card",
+        "text": "text",
+        "muted": "muted",
+    }
+
+    def _advice_view(self):
+        """View with the v5.8.0 advice widgets mocked for _render_advice."""
         view = object.__new__(event_card.EventCardView)
-        view.app = SimpleNamespace(settings={"strategy_mode": "balanced"})
-        view.app.theme_colors = {"positive": "green", "muted": "gray"}
-        # _build always creates the advice widgets before _update_advice.
-        view.advice_verdict = Mock()
+        view.app = SimpleNamespace(
+            settings={"strategy_mode": "balanced"},
+            theme_colors={
+                key: (value, value)
+                for key, value in self._THEME_COLORS.items()
+            },
+        )
+        view._advice_status_tag = "unpriced"
+        view._advice_ev_positive = False
+        view._advice_probs = {"model": None, "market": None}
+        view.advice_status = Mock()
         view.advice_outcome = Mock()
-        view.advice_details = Mock()
-        view.advice_probability = Mock()
+        view.advice_win_condition = Mock()
+        view.advice_prob_model = Mock()
+        view.advice_prob_market = Mock()
+        view.advice_prob_canvas = Mock()
+        view.advice_prob_canvas.winfo_width.return_value = 180
+        view.advice_edge = Mock()
         view.advice_ev = Mock()
+        view.advice_ev_explanation = Mock()
         view.advice_stake = Mock()
+        view.advice_kelly = Mock()
         view.advice_note = Mock()
-        view._apply_advice_theme = Mock()
+        view.advice_frame = Mock()
+        view.advice_title = Mock()
+        view.advice_factors_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_reliability_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_stake_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view._draw_probability_bar = Mock()
+        return view
+
+    def test_selected_market_stake_is_shown_as_percent_of_deposit(self):
+        view = self._advice_view()
         market = {
+            "market_type": "total",
+            "market_line": 2.5,
+            "selection": "over",
             "outcome": "Тотал больше 2.5",
             "model_prob": 0.6,
             "odds": 2.0,
             "ev": 0.2,
+            "bookmaker": "TestBook",
         }
-        with patch.object(
-            event_card, "recommended_kelly_fraction", return_value=0.025
-        ):
-            view._update_advice(market, 10000)
 
-        view.advice_stake.configure.assert_called_once_with(
-            text="Рекомендуемая ставка: 2.50% от депозита (250 ₽)"
+        view._update_advice(market, 10000)
+
+        # balanced: 0.25 kelly × EV 20% / (2.0 − 1) = 5.00%, capped at 5%.
+        view.advice_stake.configure.assert_any_call(
+            text="Рекомендуемая ставка: 500 ₽ (5.00% от банка)"
         )
 
     def test_event_advice_shows_verdict_and_market_metrics_as_badges(self):
-        view = object.__new__(event_card.EventCardView)
-        view.app = SimpleNamespace(
-            settings={"strategy_mode": "balanced"},
-            theme_colors={
-                "positive_badge": "green-tint",
-                "positive": "green",
-                "accent": "accent",
-                "hero": "hero",
-                "hero_border": "hero-border",
-                "hero_text": "hero-text",
-                "negative": "red",
-                "negative_badge": "red-tint",
-                "unpriced": "gray",
-                "unpriced_badge": "gray-tint",
-                "table": "table",
-                "border": "border",
-                "card": "card",
-                "text": "text",
-                "muted": "muted",
-            },
-        )
-        view._advice_status_tag = "unpriced"
-        view._advice_ev_positive = False
-        view.advice_verdict = Mock()
-        view.advice_outcome = Mock()
-        view.advice_frame = Mock()
-        view.advice_title = Mock()
-        view.advice_details = Mock()
-        view.advice_probability = Mock()
-        view.advice_ev = Mock()
-        view.advice_stake = Mock()
-        view.advice_note = Mock()
-        view._apply_advice_theme = event_card.EventCardView._apply_advice_theme.__get__(
-            view, event_card.EventCardView
-        )
+        view = self._advice_view()
         market = {
+            "market_type": "moneyline",
+            "market_line": 0,
+            "selection": "home",
             "outcome": "Победа хозяев",
             "verdict": "✅ СТАВИТЬ",
             "odds": 2.1,
             "model_prob": 0.6,
+            "market_prob": 0.5,
             "ev": 0.12,
-            "status_tag": "positive",
+            "bookmaker": "TestBook",
+            "last_updated_at": datetime.now(timezone.utc),
+        }
+        reliability = {
+            "sample_count": 120,
+            "brier": 0.19,
+            "ece": 0.03,
+            "calibration_status": "активный stacking",
+            "uncertainty": None,
+            "uncertainty_pp": 9.8,
         }
 
         with patch.object(
-            event_card, "recommended_kelly_fraction", return_value=0.025
+            predictor, "_default_reliability_loader",
+            return_value=reliability,
         ):
             view._update_advice(market, 10000)
 
-        view.advice_verdict.configure.assert_any_call(text="✅ СТАВИТЬ")
-        view.advice_verdict.configure.assert_any_call(
-            fg_color="green-tint", text_color="green"
+        view.advice_status.configure.assert_any_call(text="VALUE")
+        view.advice_prob_model.configure.assert_any_call(
+            text="Модель  60.0%"
         )
-        view.advice_details.configure.assert_any_call(text="Коэфф.  2.10")
-        view.advice_probability.configure.assert_any_call(
-            text="Вероятность  60.0%"
+        view.advice_prob_market.configure.assert_any_call(
+            text="Рынок (без маржи)  50.0%"
+        )
+        view.advice_edge.configure.assert_any_call(
+            text="+10.0 п.п.", text_color=("green", "green")
         )
         view.advice_ev.configure.assert_any_call(
-            text="EV  +12.0%", text_color="green"
+            text="EV  +12.0%", text_color=("green", "green")
         )
-        view.advice_frame.configure.assert_called_once_with(
-            fg_color="hero", border_color="hero-border"
+        view.advice_frame.configure.assert_any_call(
+            fg_color=("hero", "hero"), border_color=("hero-border", "hero-border")
         )
+        self.assertEqual(view._advice_status_tag, "positive")
 
     def test_non_bet_advice_uses_neutral_card_background(self):
-        view = object.__new__(event_card.EventCardView)
-        view.app = SimpleNamespace(
-            settings={"strategy_mode": "balanced"},
-            theme_colors={
-                "positive": "green",
-                "positive_badge": "green-tint",
-                "accent": "accent",
-                "hero": "hero",
-                "hero_border": "hero-border",
-                "hero_text": "hero-text",
-                "negative": "red",
-                "negative_badge": "red-tint",
-                "unpriced": "gray",
-                "unpriced_badge": "gray-tint",
-                "table": "neutral",
-                "border": "border",
-                "card": "card",
-                "text": "text",
-                "muted": "muted",
-            },
-        )
-        view._advice_status_tag = "unpriced"
-        view._advice_ev_positive = False
-        view.advice_verdict = Mock()
-        view.advice_outcome = Mock()
-        view.advice_frame = Mock()
-        view.advice_title = Mock()
-        view.advice_details = Mock()
-        view.advice_probability = Mock()
-        view.advice_ev = Mock()
-        view.advice_stake = Mock()
-        view.advice_note = Mock()
-        view._apply_advice_theme = event_card.EventCardView._apply_advice_theme.__get__(
-            view, event_card.EventCardView
-        )
+        view = self._advice_view()
         market = {
+            "market_type": "moneyline",
+            "market_line": 0,
+            "selection": "home",
             "outcome": "Пропустить",
             "verdict": "⏭ ПРОПУСТИТЬ",
             "status_tag": "negative",
             "odds": 2.0,
             "model_prob": 0.4,
+            "market_prob": 0.6,
             "ev": -0.1,
+            "bookmaker": "TestBook",
+            "last_updated_at": datetime.now(timezone.utc),
         }
 
-        with patch.object(
-            event_card, "recommended_kelly_fraction", return_value=0
-        ):
-            view._update_advice(market, 1000)
+        view._update_advice(market, 1000)
 
+        view.advice_status.configure.assert_any_call(text="НЕТ СТАВКИ")
         view.advice_frame.configure.assert_any_call(
-            fg_color="neutral", border_color="border"
-        )
-        view.advice_verdict.configure.assert_any_call(
-            fg_color="red-tint", text_color="red"
+            fg_color=("table", "table"), border_color=("border", "border")
         )
         market.update({
             "outcome": "Нет оценки",
@@ -4708,17 +4714,12 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
             "model_prob": None,
             "ev": None,
         })
-        with patch.object(
-            event_card, "recommended_kelly_fraction", return_value=0
-        ):
-            view._update_advice(market, 1000)
+        view._update_advice(market, 1000)
 
-        view.advice_verdict.configure.assert_any_call(
-            fg_color="gray-tint", text_color="gray"
-        )
         view.advice_frame.configure.assert_any_call(
-            fg_color="neutral", border_color="border"
+            fg_color=("table", "table"), border_color=("border", "border")
         )
+        self.assertEqual(view._advice_status_tag, "negative")
 
     def test_market_table_diff_updates_rows_and_preserves_scroll(self):
         class FakeMarketTree:
@@ -5455,6 +5456,10 @@ class ThemeApplyTests(unittest.TestCase):
         "theme_selector", "toolbar", "tree_frame",
     )
 
+    @unittest.skipIf(
+        sys.platform == "darwin" and os.environ.get("CI") == "true",
+        "Headless macOS runner has no WindowServer",
+    )
     def test_apply_theme_configures_real_treeview_for_both_themes(self):
         app = object.__new__(gui.BettingAdvisorApp)
         for name in self._MOCK_WIDGETS:
@@ -5983,22 +5988,39 @@ class ModelLineTests(unittest.TestCase):
                 for key in (
                     "positive", "positive_badge", "negative",
                     "negative_badge", "unpriced", "unpriced_badge",
-                    "hero", "hero_border", "hero_text", "table",
+                    "warning", "hero", "hero_border", "hero_text", "table",
                     "border", "card", "text", "muted", "accent",
                 )
             },
         )
-        view.advice_verdict = Mock()
+        view.advice_status = Mock()
         view.advice_outcome = Mock()
-        view.advice_details = Mock()
-        view.advice_probability = Mock()
+        view.advice_win_condition = Mock()
+        view.advice_prob_model = Mock()
+        view.advice_prob_market = Mock()
+        view.advice_edge = Mock()
         view.advice_ev = Mock()
+        view.advice_ev_explanation = Mock()
         view.advice_stake = Mock()
+        view.advice_kelly = Mock()
         view.advice_note = Mock()
         view.advice_frame = Mock()
         view.advice_title = Mock()
-        view.deposit_var = Mock()
-        view.deposit_var.get.return_value = "5000"
+        view.advice_factors_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_reliability_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_stake_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view._draw_probability_bar = Mock()
+        view.initial_card = {
+            "sport": "ufc",
+            "home_team": "Quentin Pasley",
+            "away_team": "Junior Tafa",
+        }
 
         market = {
             "market_type": "moneyline",
@@ -6022,6 +6044,7 @@ class ModelLineTests(unittest.TestCase):
         self.assertIn("линия модели", note_text)
         self.assertIn("EV не рассчитывается", note_text)
         self.assertEqual(view._advice_status_tag, "model")
+        view.advice_status.configure.assert_any_call(text="ОЖИДАНИЕ")
 
 
 class SidebarStateTests(unittest.TestCase):
@@ -6908,6 +6931,622 @@ class ModelEvaluatorTests(unittest.TestCase):
         )
         self.assertGreaterEqual(metrics["ece"], 0.0)
         self.assertLessEqual(metrics["ece"], 1.0)
+
+
+class ExpandedHockeyLeaguesTests(unittest.TestCase):
+    """Релиз 5.8.0: новые хоккейные турниры ESPN API.
+
+    Каждый slug подключён только после живой проверки scoreboard
+    (HTTP 200 + валидные события со счетами); лиги, отвечающие HTTP 400
+    (АХЛ, КХЛ, ШХЛ, Лиига, DEL и федеративные турниры), сознательно
+    исключены из сборщиков.
+    """
+
+    NEW_LEAGUES = {
+        "hockey/mens-college-hockey": "США. NCAA. Мужчины",
+        "hockey/womens-college-hockey": "США. NCAA. Женщины",
+        "hockey/olympics-mens-ice-hockey": "Олимпиада. Мужчины",
+        "hockey/olympics-womens-ice-hockey": "Олимпиада. Женщины",
+    }
+
+    # ESPN отвечает на эти слаги HTTP 400: они не должны попасть в
+    # ESPN_LEAGUES, чтобы не ломать сбор и не плодить ошибки в логах.
+    REJECTED_LEAGUES = (
+        "hockey/ahl",
+        "hockey/khl",
+        "hockey/shl",
+        "hockey/liiga",
+        "hockey/del",
+        "hockey/echl",
+        "hockey/champions-hockey-league",
+        "hockey/hockey-world-championship",
+    )
+
+    @staticmethod
+    def _completed_competition(home, away, home_score, away_score):
+        return {
+            "status": {"type": {"completed": True}},
+            "date": "2025-11-15T23:00:00Z",
+            "competitors": [
+                {
+                    "homeAway": "home",
+                    "team": {"displayName": home},
+                    "score": str(home_score),
+                },
+                {
+                    "homeAway": "away",
+                    "team": {"displayName": away},
+                    "score": str(away_score),
+                },
+            ],
+        }
+
+    def test_new_leagues_are_registered_with_hockey_sport(self):
+        for code, name in self.NEW_LEAGUES.items():
+            with self.subTest(league=code):
+                entry = espn_client.ESPN_LEAGUES[code]
+                self.assertEqual(entry["sport"], "hockey")
+                self.assertEqual(entry["league_name"], name)
+
+    def test_leagues_with_http_400_are_not_registered(self):
+        for code in self.REJECTED_LEAGUES:
+            with self.subTest(league=code):
+                self.assertNotIn(code, espn_client.ESPN_LEAGUES)
+
+    def test_new_leagues_are_resolved_by_the_allowlist(self):
+        enabled = list(self.NEW_LEAGUES)
+        self.assertEqual(
+            espn_client.resolve_leagues(None, enabled), enabled
+        )
+
+    def test_new_leagues_appear_in_sidebar_navigation(self):
+        hockey_section = next(
+            leagues
+            for sport, _title, leagues in gui.NAVIGATION_SECTIONS
+            if sport == "hockey"
+        )
+        hockey_names = {label for label, _code in hockey_section}
+        for name in self.NEW_LEAGUES.values():
+            with self.subTest(league=name):
+                self.assertIn(name, hockey_names)
+
+    def test_ncaa_season_starts_in_october_olympics_in_january(self):
+        now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        ncaa_start = data_collector._season_start_for_league(
+            "hockey/mens-college-hockey", now
+        )
+        self.assertEqual((ncaa_start.year, ncaa_start.month, ncaa_start.day),
+                         (2026, 10, 1))
+        olympics_start = data_collector._season_start_for_league(
+            "hockey/olympics-mens-ice-hockey", now
+        )
+        self.assertEqual(
+            (olympics_start.year, olympics_start.month, olympics_start.day),
+            (2026, 1, 1),
+        )
+
+    def test_new_league_results_are_parsed_with_scores_and_winner(self):
+        event = {
+            "id": "event-1",
+            "date": "2025-11-15T23:00:00Z",
+            "competitions": [self._completed_competition(
+                "Quinnipiac Bobcats", "Boston University Terriers", 6, 2
+            )],
+        }
+        result = data_collector._parse_completed_competition(
+            event, event["competitions"][0], "hockey/mens-college-hockey"
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], "hockey")
+        self.assertEqual(result[2], "Quinnipiac Bobcats")
+        self.assertEqual(result[3], "Boston University Terriers")
+        self.assertEqual((result[4], result[5]), (6, 2))
+        self.assertEqual(result[6], "home")
+        self.assertEqual(result[7], "США. NCAA. Мужчины")
+
+    def test_new_league_odds_rows_keep_sport_and_league_name(self):
+        rows = odds_collector._build_odds_rows(
+            [
+                {
+                    "id": "event-1",
+                    "date": "2026-02-22T13:10:00Z",
+                    "competitions": [
+                        {
+                            "id": "game-1",
+                            "competitors": [
+                                {
+                                    "homeAway": "home",
+                                    "team": {"displayName": "Canada"},
+                                },
+                                {
+                                    "homeAway": "away",
+                                    "team": {"displayName": "United States"},
+                                },
+                            ],
+                        }
+                    ],
+                    "odds": [
+                        {
+                            "provider": {"id": "book-1", "name": "Book"},
+                            "moneyline": {
+                                "home": {"close": {"odds": "-110"}},
+                                "away": {"close": {"odds": "-110"}},
+                            },
+                        }
+                    ],
+                }
+            ],
+            datetime(2026, 2, 20, tzinfo=timezone.utc),
+            "hockey/olympics-mens-ice-hockey",
+        )
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][1], "hockey")
+        self.assertEqual(rows[0][-1], "Олимпиада. Мужчины")
+
+    def test_poisson_model_is_league_scoped_for_new_leagues(self):
+        stats = [
+            {
+                "league_home_avg": 3.0, "league_away_avg": 2.8,
+                "team_role": None, "venue": None,
+            },
+            {
+                "team_role": "home_team", "venue": "home",
+                "goals_for_avg": 3.6, "goals_against_avg": 2.4,
+                "match_count": 10,
+            },
+            {
+                "team_role": "away_team", "venue": "away",
+                "goals_for_avg": 2.2, "goals_against_avg": 3.1,
+                "match_count": 10,
+            },
+        ]
+        with patch.object(
+            predictor, "get_team_goal_stats", return_value=stats
+        ) as loader:
+            matrix = predictor.get_score_probability_matrix(
+                "hockey",
+                "Quinnipiac Bobcats",
+                "Boston University Terriers",
+                "США. NCAA. Мужчины",
+            )
+
+        self.assertIsNotNone(matrix)
+        loader.assert_called_once_with(
+            "hockey",
+            predictor.normalize_team_name("Quinnipiac Bobcats"),
+            predictor.normalize_team_name("Boston University Terriers"),
+            "США. NCAA. Мужчины",
+        )
+        total_probability = sum(sum(row) for row in matrix)
+        self.assertAlmostEqual(total_probability, 1.0, places=9)
+
+
+class MainAdviceModelTests(unittest.TestCase):
+    """Главный совет 5.8.0: статусы, линия, Kelly, факторы, надёжность."""
+
+    def _market(self, **overrides):
+        market = {
+            "market_type": "total",
+            "market_line": 5.5,
+            "selection": "over",
+            "outcome": "Общий тотал: больше 5.5 (ТБ 5.5)",
+            "model_prob": 0.58,
+            "raw_model_prob": 0.55,
+            "market_prob": 0.50,
+            "market_margin": 0.048,
+            "push_prob": 0.0,
+            "odds": 2.10,
+            "ev": 0.218,
+            "verdict": "✅ СТАВИТЬ",
+            "bookmaker": "espn",
+            "last_updated_at": datetime.now(timezone.utc),
+            "expected_home_score": 3.2,
+            "expected_away_score": 2.7,
+        }
+        market.update(overrides)
+        return market
+
+    @staticmethod
+    def _reliability(sample_count=120, **overrides):
+        reliability = {
+            "sample_count": sample_count,
+            "brier": 0.19 if sample_count else None,
+            "ece": 0.03 if sample_count else None,
+            "calibration_status": (
+                "активный stacking" if sample_count else None
+            ),
+            "uncertainty": None,
+            "uncertainty_pp": 9.8 if sample_count >= 30 else None,
+        }
+        reliability.update(overrides)
+        return reliability
+
+    def _advice(self, markets, focus_market=None, sample_count=120, **kwargs):
+        kwargs.setdefault(
+            "reliability_loader",
+            lambda _sport, _market_type, _model, _market: self._reliability(
+                sample_count
+            ),
+        )
+        kwargs.setdefault("sport", "hockey")
+        kwargs.setdefault("home_team", "Boston Bruins")
+        kwargs.setdefault("away_team", "Toronto Maple Leafs")
+        kwargs.setdefault("strategy_mode", "balanced")
+        kwargs.setdefault("deposit", 5000.0)
+        return predictor.build_main_advice(
+            markets, focus_market=focus_market, **kwargs
+        )
+
+    def test_value_status_requires_fresh_line_ev_and_samples(self):
+        advice = self._advice([self._market()])
+
+        self.assertEqual(advice["status"], "VALUE")
+        self.assertFalse(advice["is_model_line"])
+        self.assertFalse(advice["odds_stale"])
+        self.assertEqual(advice["odds_source"], "espn")
+        self.assertEqual(advice["win_condition"], (
+            "В матче будет заброшено 6 или более шайб"
+        ))
+        self.assertEqual(advice["match_name"],
+                         "Бостон Брюинз — Торонто Мейпл Лифс")
+
+    def test_waiting_status_when_line_is_stale(self):
+        stale_time = datetime.now(timezone.utc) - timedelta(hours=30)
+        advice = self._advice(
+            [self._market(last_updated_at=stale_time)]
+        )
+
+        self.assertEqual(advice["status"], "ОЖИДАНИЕ")
+        self.assertTrue(advice["odds_stale"])
+        self.assertIn("устарела", advice["reason"])
+
+    def test_waiting_status_with_only_model_line(self):
+        advice = self._advice([self._market(
+            odds=None, ev=None, is_model_line=True,
+            bookmaker=predictor.MODEL_LINE_BOOKMAKER, market_prob=None,
+        )])
+
+        self.assertEqual(advice["status"], "ОЖИДАНИЕ")
+        self.assertTrue(advice["is_model_line"])
+        self.assertIsNone(advice["odds_source"])
+        self.assertIn("линия модели", advice["reason"])
+
+    def test_waiting_status_with_insufficient_samples(self):
+        advice = self._advice(
+            [self._market()], sample_count=10
+        )
+
+        self.assertEqual(advice["status"], "ОЖИДАНИЕ")
+        self.assertIn("Недостаточно завершённых наблюдений", advice["reason"])
+        self.assertIn("10 из 50", advice["reason"])
+
+    def test_no_bet_status_when_ev_below_strategy_threshold(self):
+        advice = self._advice([self._market(ev=0.01)])
+
+        self.assertEqual(advice["status"], "НЕТ СТАВКИ")
+        self.assertIn("перевес", advice["reason"].lower())
+
+    def test_no_bet_status_without_markets(self):
+        advice = self._advice([])
+
+        self.assertEqual(advice["status"], "НЕТ СТАВКИ")
+        self.assertIsNone(advice["outcome"])
+        self.assertIsNone(advice["win_condition"])
+
+    def test_no_bet_status_with_invalid_model_probability(self):
+        for bad_value in (1.5, -0.2, True, None, "0.6"):
+            with self.subTest(model_prob=bad_value):
+                advice = self._advice([self._market(model_prob=bad_value)])
+                self.assertEqual(advice["status"], "НЕТ СТАВКИ")
+                self.assertIsNone(advice["model_prob"])
+
+    def test_edge_pp_is_difference_between_model_and_devig_market(self):
+        advice = self._advice([self._market()])
+
+        self.assertAlmostEqual(advice["edge_pp"], 8.0, places=9)
+
+    def test_kelly_stake_steps_use_full_kelly_multiplier_and_cap(self):
+        advice = self._advice([self._market()])
+
+        # Полный Kelly = EV / (кэф − 1).
+        self.assertAlmostEqual(
+            advice["full_kelly_fraction"], 0.218 / 1.10, places=12
+        )
+        self.assertEqual(advice["kelly_multiplier"], 0.25)
+        self.assertEqual(advice["kelly_cap_fraction"], 0.05)
+        # 0.25 × 0.218 / 1.10 = 4.95% — ниже cap 5%.
+        self.assertAlmostEqual(advice["stake_fraction"], 0.0495454, places=5)
+        self.assertAlmostEqual(advice["stake_percent"], 4.9545, places=3)
+        self.assertAlmostEqual(advice["stake_amount"], 247.727, places=2)
+
+    def test_stake_is_capped_by_strategy_limit(self):
+        advice = self._advice(
+            [self._market(odds=1.5, ev=0.5, model_prob=0.9)]
+        )
+
+        self.assertEqual(advice["stake_fraction"], 0.05)
+        self.assertAlmostEqual(advice["stake_amount"], 250.0, places=9)
+
+    def test_win_condition_texts_cover_sport_markets(self):
+        cases = (
+            (("moneyline", "home", 0, "hockey", "Boston Bruins"),
+             "Победа Бостон Брюинз (П1) в основное время"),
+            (("moneyline", "away", 0, "hockey", ""),
+             "Победа гостей (П2) в основное время"),
+            (("total", "over", 5.5, "hockey", ""),
+             "В матче будет заброшено 6 или более шайб"),
+            (("total", "under", 5.5, "hockey", ""),
+             "В матче будет заброшено не более 5 шайб"),
+            (("spread", "home", -1.5, "hockey", "Boston Bruins"),
+             "Бостон Брюинз победит с преимуществом в 2 шайбы и больше"),
+            (("team_total", "home_over", 1.5, "hockey", "Boston Bruins"),
+             "Заброшено Бостон Брюинз: 2 или более шайб"),
+            (("both_teams_to_score", "yes", 0, "hockey", ""),
+             "Обе команды забросят хотя бы по одной шайбе"),
+            (("correct_score", "2:1", 0, "football", ""),
+             "Матч завершится со счётом 2:1"),
+        )
+        for (market_type, selection, line, sport, team), expected in cases:
+            with self.subTest(market=(market_type, selection, sport)):
+                self.assertEqual(
+                    predictor.win_condition_text(
+                        market_type, selection, line, sport, team, ""
+                    ),
+                    expected,
+                )
+
+    def test_factors_use_only_real_calculated_numbers(self):
+        advice = self._advice([self._market()])
+        joined = "\n".join(advice["factors"])
+
+        self.assertIn("Ожидаемый счёт модели: 3.20 — 2.70", joined)
+        self.assertIn("Вероятность модели 58.0%", joined)
+        self.assertIn("рынка без маржи 50.0%", joined)
+        self.assertIn("перевес +8.0 п.п.", joined)
+        self.assertIn("Маржа линии букмекера: 4.8%", joined)
+        self.assertIn("EV при коэффициенте 2.10: +21.8%", joined)
+        self.assertIn("Источник линии: espn", joined)
+
+    def test_factors_stay_honest_without_market_data(self):
+        advice = self._advice([self._market(
+            odds=None, ev=None, market_prob=None, market_margin=None,
+            expected_home_score=None, expected_away_score=None,
+            is_model_line=True, bookmaker=predictor.MODEL_LINE_BOOKMAKER,
+        )])
+        joined = "\n".join(advice["factors"])
+
+        self.assertNotIn("Источник линии", joined)
+        self.assertNotIn("Маржа линии", joined)
+        self.assertIn("Вероятность модели 58.0%", joined)
+
+    def test_reliability_fields_surface_from_the_loader(self):
+        advice = self._advice(
+            [self._market()],
+            sample_count=200,
+        )
+
+        self.assertEqual(advice["sample_count"], 200)
+        self.assertAlmostEqual(advice["brier"], 0.19, places=9)
+        self.assertAlmostEqual(advice["ece"], 0.03, places=9)
+        self.assertEqual(advice["calibration_status"], "активный stacking")
+        self.assertAlmostEqual(advice["uncertainty_pp"], 9.8, places=9)
+
+    def test_wilson_uncertainty_needs_a_minimum_sample(self):
+        self.assertIsNone(predictor._wilson_uncertainty_pp(0.6, 10))
+        self.assertIsNone(predictor._wilson_uncertainty_pp(0.6, 29))
+        interval = predictor._wilson_uncertainty_pp(0.6, 30)
+        self.assertIsNotNone(interval)
+        lower_bound, upper_bound, half_width = interval
+        self.assertLess(lower_bound, 0.6)
+        self.assertGreater(upper_bound, 0.6)
+        self.assertAlmostEqual(
+            upper_bound - lower_bound, 2.0 * half_width, places=12
+        )
+        # Некорректные входные данные честно дают «нет оценки».
+        self.assertIsNone(predictor._wilson_uncertainty_pp(1.5, 100))
+        self.assertIsNone(predictor._wilson_uncertainty_pp(True, 100))
+
+    def test_default_reliability_loader_survives_database_failure(self):
+        with patch.object(
+            predictor._ensemble_calibrator,
+            "_load_samples",
+            side_effect=ConnectionError("no database"),
+        ):
+            reliability = predictor._default_reliability_loader(
+                "hockey", "total", 0.6, 0.5
+            )
+
+        self.assertEqual(reliability["sample_count"], 0)
+        self.assertIsNone(reliability["brier"])
+        self.assertIsNone(reliability["ece"])
+        self.assertEqual(reliability["calibration_status"], "холодный старт")
+        self.assertIsNone(reliability["uncertainty_pp"])
+
+    def test_ev_explanation_speaks_in_units_of_turnover(self):
+        explanation = predictor._ev_explanation(0.042)
+        self.assertEqual(explanation, (
+            "Ожидаемая прибыль +4.2 ед. на каждые 100 ед. оборота "
+            "на дистанции"
+        ))
+        self.assertIsNone(predictor._ev_explanation(None))
+        self.assertIsNone(predictor._ev_explanation(float("nan")))
+
+    def test_deposit_is_included_in_the_stake_block(self):
+        advice = self._advice([self._market()], deposit=0.0)
+        self.assertEqual(advice["deposit"], 0.0)
+        self.assertEqual(advice["stake_amount"], 0.0)
+        advice = self._advice([self._market()], deposit=-5)
+        self.assertIsNone(advice["deposit"])
+        self.assertIsNone(advice["stake_amount"])
+
+
+class MainAdviceCardTests(unittest.TestCase):
+    """Карточка 5.8.0: шкала вероятностей и сворачиваемые разделы."""
+
+    _THEME_COLORS = {
+        "positive": "green", "positive_badge": "green-tint",
+        "negative": "red", "negative_badge": "red-tint",
+        "unpriced": "gray", "unpriced_badge": "gray-tint",
+        "accent": "accent", "warning": "amber",
+        "hero": "hero", "hero_border": "hero-border",
+        "hero_text": "hero-text", "table": "table", "border": "border",
+        "card": "card", "text": "text", "muted": "muted",
+    }
+
+    def _view(self):
+        view = object.__new__(event_card.EventCardView)
+        view.app = SimpleNamespace(
+            settings={"strategy_mode": "balanced"},
+            theme_colors={
+                key: (value, value)
+                for key, value in self._THEME_COLORS.items()
+            },
+        )
+        view._advice_status_tag = "unpriced"
+        view._advice_ev_positive = False
+        view._advice_probs = {"model": None, "market": None}
+        for name in (
+            "advice_status", "advice_outcome", "advice_win_condition",
+            "advice_prob_model", "advice_prob_market", "advice_edge",
+            "advice_ev", "advice_ev_explanation", "advice_stake",
+            "advice_kelly", "advice_note", "advice_frame", "advice_title",
+        ):
+            setattr(view, name, Mock())
+        view.advice_prob_canvas = Mock()
+        view.advice_prob_canvas.winfo_width.return_value = 200
+        view.advice_factors_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_reliability_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_stake_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        return view
+
+    def test_advice_sections_show_reliability_and_stake_details(self):
+        view = self._view()
+        market = {
+            "market_type": "total",
+            "market_line": 5.5,
+            "selection": "over",
+            "outcome": "Общий тотал: больше 5.5 (ТБ 5.5)",
+            "model_prob": 0.58,
+            "raw_model_prob": 0.55,
+            "market_prob": 0.50,
+            "market_margin": 0.048,
+            "push_prob": 0.0,
+            "odds": 2.10,
+            "ev": 0.218,
+            "verdict": "✅ СТАВИТЬ",
+            "bookmaker": "espn",
+            "last_updated_at": datetime.now(timezone.utc),
+            "expected_home_score": 3.2,
+            "expected_away_score": 2.7,
+        }
+        reliability = {
+            "sample_count": 120,
+            "brier": 0.19,
+            "ece": 0.03,
+            "calibration_status": "активный stacking",
+            "uncertainty": None,
+            "uncertainty_pp": 9.8,
+        }
+
+        with patch.object(
+            predictor, "_default_reliability_loader",
+            return_value=reliability,
+        ):
+            view._update_advice(market, 5000.0)
+
+        factors_text = view.advice_factors_section.label.configure.call_args[
+            1
+        ]["text"]
+        self.assertIn("Ожидаемый счёт модели", factors_text)
+        reliability_text = (
+            view.advice_reliability_section.label.configure.call_args[1][
+                "text"
+            ]
+        )
+        self.assertIn("Завершённых наблюдений по рынку: 120",
+                      reliability_text)
+        self.assertIn("Brier Score: 0.1900", reliability_text)
+        self.assertIn("ECE: 0.0300", reliability_text)
+        self.assertIn("Калибровка: активный stacking", reliability_text)
+        self.assertIn("±9.8 п.п.", reliability_text)
+        stake_text = (
+            view.advice_stake_section.label.configure.call_args[1]["text"]
+        )
+        self.assertIn("Банк (депозит)", stake_text)
+        self.assertIn("Полный Kelly: 19.82%", stake_text)
+        self.assertIn("Доля Kelly стратегии: 0.25×", stake_text)
+        self.assertIn("Верхнее ограничение (cap): 5.00%", stake_text)
+        self.assertIn("Итоговая ставка", stake_text)
+
+    def test_waiting_status_uses_warning_badge_and_neutral_card(self):
+        view = self._view()
+        stale_time = datetime.now(timezone.utc) - timedelta(hours=30)
+        market = {
+            "market_type": "total",
+            "market_line": 5.5,
+            "selection": "over",
+            "outcome": "Тотал больше 5.5",
+            "model_prob": 0.58,
+            "market_prob": 0.50,
+            "odds": 2.10,
+            "ev": 0.218,
+            "bookmaker": "espn",
+            "last_updated_at": stale_time,
+        }
+
+        view._render_advice(predictor.build_main_advice(
+            [market], sport="hockey", strategy_mode="balanced",
+            deposit=1000.0,
+            reliability_loader=lambda *_args: (
+                MainAdviceModelTests._reliability(120)
+            ),
+        ))
+
+        view.advice_status.configure.assert_any_call(text="ОЖИДАНИЕ")
+        self.assertEqual(view._advice_status_tag, "waiting")
+
+    def test_probability_bar_draws_model_and_market_bands(self):
+        view = self._view()
+        rectangles = []
+
+        def record(*args, **kwargs):
+            rectangles.append((args, kwargs))
+            return len(rectangles)
+
+        canvas = Mock()
+        canvas.winfo_width.return_value = 200
+        canvas.create_rectangle.side_effect = record
+        canvas.create_text.side_effect = record
+        view.advice_prob_canvas = canvas
+
+        view._advice_probs = {"model": 0.58, "market": 0.50}
+        view._draw_probability_bar()
+
+        fills = [
+            kwargs.get("fill") or args[-1]
+            for args, kwargs in rectangles
+            if (kwargs.get("fill") or (args and args[-1] in
+                {"accent", "muted", "gray-tint"}))
+        ]
+        self.assertIn("accent", fills)
+        self.assertIn("muted", fills)
+
+        canvas.delete("all")
+        rectangles.clear()
+        view._advice_probs = {"model": None, "market": None}
+        view._draw_probability_bar()
+        texts = [kwargs.get("text") for _args, kwargs in rectangles]
+        self.assertTrue(any(
+            "Вероятности недоступны" == text for text in texts
+        ))
 
 
 if __name__ == "__main__":

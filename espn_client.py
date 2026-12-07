@@ -54,6 +54,30 @@ ESPN_LEAGUES = {
         "sport": "hockey",
         "league_name": "NHL",
     },
+    # Дополнительные хоккейные турниры 5.8.0. Каждый slug проверен
+    # живым запросом к scoreboard (HTTP 200 + непустой фид событий с
+    # датами, участниками и счетами завершённых матчей). Слаги, которые
+    # ESPN отвечает HTTP 400 (федеративные лиги вне scoreboards API),
+    # сознательно не подключены: ahl, khl, shl, liiga, del, echl,
+    # champions-hockey-league, hockey-world-championship, world-juniors,
+    # spengler-cup, czech-extraliga и т.п. — их добавление ломало бы
+    # сбор (каждый день сезона давал бы HTTP 400) и засоряло бы логи.
+    "hockey/mens-college-hockey": {
+        "sport": "hockey",
+        "league_name": "США. NCAA. Мужчины",
+    },
+    "hockey/womens-college-hockey": {
+        "sport": "hockey",
+        "league_name": "США. NCAA. Женщины",
+    },
+    "hockey/olympics-mens-ice-hockey": {
+        "sport": "hockey",
+        "league_name": "Олимпиада. Мужчины",
+    },
+    "hockey/olympics-womens-ice-hockey": {
+        "sport": "hockey",
+        "league_name": "Олимпиада. Женщины",
+    },
     "basketball/nba": {
         "sport": "basketball",
         "league_name": "NBA",

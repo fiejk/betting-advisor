@@ -5,6 +5,10 @@ from tkinter import Canvas, StringVar, ttk
 
 from filters import favorite_match_key, format_local_datetime, verdict_status_tag
 from predictor import (
+    ADVICE_STATUS_NO_BET,
+    ADVICE_STATUS_VALUE,
+    ADVICE_STATUS_WAITING,
+    build_main_advice,
     display_team_name,
     generate_match_analysis_summary,
     recommended_kelly_fraction,
@@ -30,6 +34,71 @@ def _best_odds_suffix(market, odds):
         f"  ·  лучший кэф: {float(best_odds):.2f} "
         f"({market.get('best_odds_source')})"
     )
+
+
+class _CollapsibleSection(ctk.CTkFrame):
+    """Компактный сворачиваемый раздел карточки (клик по заголовку).
+
+    Держит карточку чистой: разворачиваются только те подробности,
+    которые нужны пользователю прямо сейчас. Все цвета обновляются
+    централизованно через apply_theme при смене темы.
+    """
+
+    def __init__(self, master, title, app):
+        super().__init__(master, fg_color="transparent")
+        self._title = title
+        self._is_open = False
+        colors = app.theme_colors
+        self.toggle_button = ctk.CTkButton(
+            self,
+            text=f"▸  {title}",
+            anchor="w",
+            height=30,
+            corner_radius=RADIUS["compact"],
+            fg_color=colors["card"],
+            hover_color=colors["hover"],
+            text_color=colors["muted"],
+            font=_font(11, "bold"),
+            command=self.toggle,
+        )
+        self.toggle_button.pack(fill="x")
+        self.content = ctk.CTkFrame(
+            self,
+            fg_color=colors["card"],
+            corner_radius=RADIUS["compact"],
+        )
+        self.label = ctk.CTkLabel(
+            self.content,
+            text="",
+            font=_font(11),
+            text_color=colors["text"],
+            anchor="nw",
+            justify="left",
+            wraplength=560,
+        )
+        self.label.pack(fill="x", padx=10, pady=8)
+
+    def toggle(self):
+        self._is_open = not self._is_open
+        if self._is_open:
+            self.toggle_button.configure(text=f"▾  {self._title}")
+            self.content.pack(fill="x", pady=(2, 0))
+        else:
+            self.toggle_button.configure(text=f"▸  {self._title}")
+            self.content.pack_forget()
+
+    def set_open(self, is_open):
+        if is_open != self._is_open:
+            self.toggle()
+
+    def apply_theme(self, colors):
+        self.toggle_button.configure(
+            fg_color=colors["card"],
+            hover_color=colors["hover"],
+            text_color=colors["muted"],
+        )
+        self.content.configure(fg_color=colors["card"])
+        self.label.configure(text_color=colors["text"])
 
 
 class EventCardView:
@@ -284,8 +353,8 @@ class EventCardView:
 
         self.advice_frame = ctk.CTkFrame(
             content,
-            fg_color=app.theme_colors["hero"],
-            border_color=app.theme_colors["hero_border"],
+            fg_color=app.theme_colors["table"],
+            border_color=app.theme_colors["border"],
             border_width=1,
             corner_radius=RADIUS["card"],
         )
@@ -296,90 +365,138 @@ class EventCardView:
             self.advice_frame,
             text="Главный совет модели",
             font=_font(14, "bold"),
-            text_color=app.theme_colors["hero_text"],
+            text_color=app.theme_colors["text"],
             anchor="w",
         )
         self.advice_title.pack(
             fill="x", padx=SPACING["card"], pady=(SPACING["card"], 3)
         )
-        self.advice_badge_row = ctk.CTkFrame(
+        # Визуальный центр блока — статус и выбранный исход, а не кнопка
+        # ставки: размер ставки вынесен ниже в строку расчёта.
+        self.advice_head_row = ctk.CTkFrame(
             self.advice_frame, fg_color="transparent"
         )
-        self.advice_badge_row.pack(
-            fill="x", padx=SPACING["card"], pady=3
-        )
-        self.advice_verdict = ctk.CTkLabel(
-            self.advice_badge_row,
+        self.advice_head_row.pack(fill="x", padx=SPACING["card"], pady=3)
+        self.advice_status = ctk.CTkLabel(
+            self.advice_head_row,
             text="",
-            font=_font(11, "bold"),
+            font=_font(12, "bold"),
             fg_color=app.theme_colors["unpriced_badge"],
             text_color=app.theme_colors["unpriced"],
             corner_radius=RADIUS["compact"],
             padx=SPACING["badge"],
             pady=6,
         )
-        self.advice_verdict.pack(side="left", padx=(0, 7))
+        self.advice_status.pack(side="left", padx=(0, 10))
         self.advice_outcome = ctk.CTkLabel(
-            self.advice_badge_row,
+            self.advice_head_row,
             text="",
-            font=_font(13, "bold"),
+            font=_font(16, "bold"),
             anchor="w",
-            fg_color=app.theme_colors["card"],
             text_color=app.theme_colors["text"],
-            corner_radius=RADIUS["compact"],
-            padx=SPACING["badge"],
-            pady=6,
         )
-        self.advice_outcome.pack(side="left", padx=7)
-        self.advice_badges_frame = ctk.CTkFrame(
-            self.advice_frame, fg_color="transparent"
-        )
-        self.advice_badges_frame.pack(
-            fill="x", padx=SPACING["card"], pady=(2, 0)
-        )
-        self.advice_details = ctk.CTkLabel(
-            self.advice_badges_frame,
-            text="",
-            font=_font(11, "bold"),
-            fg_color=app.theme_colors["card"],
-            text_color=app.theme_colors["text"],
-            corner_radius=RADIUS["compact"],
-            padx=SPACING["badge"],
-            pady=5,
-        )
-        self.advice_details.pack(side="left", padx=(0, 7), pady=2)
-        self.advice_probability = ctk.CTkLabel(
-            self.advice_badges_frame,
+        self.advice_outcome.pack(side="left", fill="x", expand=True)
+        self.advice_win_condition = ctk.CTkLabel(
+            self.advice_frame,
             text="",
             font=_font(11),
-            fg_color=app.theme_colors["card"],
+            text_color=app.theme_colors["muted"],
+            anchor="w",
+        )
+        self.advice_win_condition.pack(
+            fill="x", padx=SPACING["card"], pady=(2, 4)
+        )
+        self.advice_prob_row = ctk.CTkFrame(
+            self.advice_frame, fg_color="transparent"
+        )
+        self.advice_prob_row.pack(
+            fill="x", padx=SPACING["card"], pady=(2, 2)
+        )
+        self.advice_prob_model = ctk.CTkLabel(
+            self.advice_prob_row,
+            text="",
+            font=_font(11, "bold"),
             text_color=app.theme_colors["text"],
+        )
+        self.advice_prob_model.pack(side="left")
+        self.advice_prob_canvas = Canvas(
+            self.advice_prob_row,
+            width=180,
+            height=30,
+            highlightthickness=0,
+            bd=0,
+            background=self._hex("card"),
+        )
+        self.advice_prob_canvas.pack(
+            side="left", fill="x", expand=True, padx=10
+        )
+        self.advice_prob_canvas.bind(
+            "<Configure>", lambda _event: self._draw_probability_bar()
+        )
+        self.advice_prob_market = ctk.CTkLabel(
+            self.advice_prob_row,
+            text="",
+            font=_font(11, "bold"),
+            text_color=app.theme_colors["text"],
+        )
+        self.advice_prob_market.pack(side="left")
+        self.advice_edge = ctk.CTkLabel(
+            self.advice_prob_row,
+            text="",
+            font=_font(12, "bold"),
+            fg_color=app.theme_colors["card"],
+            text_color=app.theme_colors["muted"],
             corner_radius=RADIUS["compact"],
             padx=SPACING["badge"],
-            pady=5,
+            pady=4,
         )
-        self.advice_probability.pack(side="left", padx=7, pady=2)
+        self.advice_edge.pack(side="left", padx=(10, 0))
+        self.advice_ev_row = ctk.CTkFrame(
+            self.advice_frame, fg_color="transparent"
+        )
+        self.advice_ev_row.pack(fill="x", padx=SPACING["card"], pady=(4, 0))
         self.advice_ev = ctk.CTkLabel(
-            self.advice_badges_frame,
+            self.advice_ev_row,
             text="",
             font=_font(11, "bold"),
             fg_color=app.theme_colors["card"],
-            text_color=app.theme_colors["positive"],
+            text_color=app.theme_colors["muted"],
             corner_radius=RADIUS["compact"],
             padx=SPACING["badge"],
             pady=5,
         )
-        self.advice_ev.pack(side="left", padx=7, pady=2)
+        self.advice_ev.pack(side="left", padx=(0, 7))
+        self.advice_ev_explanation = ctk.CTkLabel(
+            self.advice_ev_row,
+            text="",
+            font=_font(10),
+            text_color=app.theme_colors["muted"],
+            anchor="w",
+            justify="left",
+        )
+        self.advice_ev_explanation.pack(
+            side="left", fill="x", expand=True, padx=(0, 7)
+        )
+        # Ставка — не главный акцент: строка суммы и доли Kelly ниже
+        # сравнения вероятностей.
         self.advice_stake = ctk.CTkLabel(
             self.advice_frame,
             text="",
-            font=_font(22, "bold"),
+            font=_font(13, "bold"),
             anchor="w",
-            text_color=app.theme_colors["hero_text"],
+            text_color=app.theme_colors["text"],
         )
         self.advice_stake.pack(
-            fill="x", padx=SPACING["card"], pady=(8, 2)
+            fill="x", padx=SPACING["card"], pady=(8, 0)
         )
+        self.advice_kelly = ctk.CTkLabel(
+            self.advice_frame,
+            text="",
+            font=_font(10),
+            anchor="w",
+            text_color=app.theme_colors["muted"],
+        )
+        self.advice_kelly.pack(fill="x", padx=SPACING["card"], pady=(1, 0))
         self.advice_note = ctk.CTkLabel(
             self.advice_frame,
             text="",
@@ -388,8 +505,31 @@ class EventCardView:
             text_color=app.theme_colors["muted"],
         )
         self.advice_note.pack(
-            fill="x", padx=SPACING["card"], pady=(2, SPACING["card"])
+            fill="x", padx=SPACING["card"], pady=(2, 6)
         )
+        # Три сворачиваемых раздела подробностей.
+        self.advice_factors_section = _CollapsibleSection(
+            self.advice_frame, "Почему выбран этот исход?", app
+        )
+        self.advice_factors_section.pack(
+            fill="x", padx=SPACING["card"], pady=(0, 2)
+        )
+        self.advice_factors = self.advice_factors_section.label
+        self.advice_reliability_section = _CollapsibleSection(
+            self.advice_frame, "Надёжность прогноза", app
+        )
+        self.advice_reliability_section.pack(
+            fill="x", padx=SPACING["card"], pady=(0, 2)
+        )
+        self.advice_reliability = self.advice_reliability_section.label
+        self.advice_stake_section = _CollapsibleSection(
+            self.advice_frame, "Расчёт ставки", app
+        )
+        self.advice_stake_section.pack(
+            fill="x", padx=SPACING["card"], pady=(0, SPACING["card"])
+        )
+        self.advice_stake_details = self.advice_stake_section.label
+        self._advice_probs = {"model": None, "market": None}
         self._advice_wraplength = 600
         self.advice_frame.bind("<Configure>", self._resize_advice_text)
 
@@ -482,13 +622,13 @@ class EventCardView:
             "deposit_frame": self.deposit_frame,
             "advice_frame": self.advice_frame,
             "advice_title": self.advice_title,
-            "advice_verdict": self.advice_verdict,
+            "advice_status": self.advice_status,
             "advice_outcome": self.advice_outcome,
             "advice_stake": self.advice_stake,
-            "advice_details": self.advice_details,
+            "advice_kelly": self.advice_kelly,
             "advice_badges": (
-                self.advice_details,
-                self.advice_probability,
+                self.advice_status,
+                self.advice_edge,
                 self.advice_ev,
             ),
             "advice_note": self.advice_note,
@@ -1030,6 +1170,12 @@ class EventCardView:
         self.advice_outcome.configure(wraplength=wraplength)
         self.advice_stake.configure(wraplength=wraplength)
         self.advice_note.configure(wraplength=wraplength)
+        for section in (
+            self.advice_factors_section,
+            self.advice_reliability_section,
+            self.advice_stake_section,
+        ):
+            section.label.configure(wraplength=max(240, wraplength - 40))
 
     @staticmethod
     def _parse_deposit(value):
@@ -1069,92 +1215,257 @@ class EventCardView:
             self._parse_deposit(self.deposit_var.get()),
         )
 
+    def _advice_card_context(self):
+        """Card dict feeding the advice (sport/teams); safe on fake apps."""
+        event_cards = getattr(self.app, "event_cards", None)
+        card = (
+            event_cards.get(self.event_key)
+            if isinstance(event_cards, dict) else None
+        )
+        if card is None:
+            card = getattr(self, "initial_card", None) or {}
+        return card
+
     def _update_advice(self, market, deposit):
-        if market is not None:
-            probability = market.get("model_prob")
-            odds = market.get("odds")
-            verdict = market.get("verdict") or "Оценка недоступна"
-            status_tag = market.get("status_tag") or verdict_status_tag(
-                verdict, odds
-            )
-            self._advice_status_tag = (
-                status_tag
-                if status_tag in {"positive", "negative", "unpriced", "model"}
-                else "unpriced"
-            )
-            self.advice_verdict.configure(text=verdict)
-            fraction = recommended_kelly_fraction(
-                probability,
-                odds,
+        card = self._advice_card_context()
+        try:
+            advice = build_main_advice(
+                [market] if market is not None else [],
+                focus_market=market,
+                sport=card.get("sport"),
+                home_team=card.get("home_team") or "",
+                away_team=card.get("away_team") or "",
                 strategy_mode=self.app.settings["strategy_mode"],
-                expected_value=market.get("ev"),
+                deposit=deposit,
             )
-            amount = deposit * fraction if deposit is not None else None
-            self.advice_outcome.configure(
-                text=market.get("outcome", "—")
-            )
-            self.advice_details.configure(
-                text=f"Коэфф.  {odds:.2f}" if odds is not None
-                else "Коэфф.  —"
-            )
-            self._advice_ev_positive = (
-                self._advice_status_tag == "positive"
-                and market.get("ev") is not None
-                and market["ev"] > 0
-            )
-            self.advice_probability.configure(
-                text=(
-                    f"Вероятность  {probability * 100:.1f}%"
-                    if probability is not None else
-                    "Вероятность  —"
-                )
-            )
-            self.advice_ev.configure(
-                text=(
-                    f"EV  {market['ev'] * 100:+.1f}%"
-                    if market.get("ev") is not None else
-                    "EV  —"
-                ),
-                text_color=(
-                    self.app.theme_colors["positive"]
-                    if market.get("ev") is not None and market["ev"] > 0
-                    else self.app.theme_colors["muted"]
-                ),
-            )
-            stake_text = (
-                f"Рекомендуемая ставка: {fraction * 100:.2f}% от депозита"
-            )
-            stake_text += (
-                f" ({self._format_rubles(amount)})"
-                if amount is not None else " (сумма —)"
-            )
-            self.advice_stake.configure(text=stake_text)
-            if market.get("is_model_line"):
-                note = (
-                    "Показана линия модели (fair odds): линия букмекера "
-                    "недоступна, поэтому EV не рассчитывается."
-                )
-            elif odds is None:
-                note = "Линия отсутствует: прогноз основан только на статистике."
-            elif fraction > 0:
-                note = "Положительное математическое ожидание по модели."
-            else:
-                note = "Положительного EV нет; рекомендуемая ставка — 0 ₽."
-            if deposit is None:
-                note += " Укажите корректный депозит."
-            self.advice_note.configure(text=note)
-            self._apply_advice_theme()
+        except Exception:
+            # Совет не должен ломать карточку: при любом сбое слоя
+            # расчётов показываем честное «нет совета».
+            advice = None
+        self._render_advice(advice)
+
+    def _render_advice(self, advice):
+        if advice is None:
+            advice = {
+                "status": ADVICE_STATUS_NO_BET,
+                "reason": "Не удалось рассчитать совет модели.",
+                "outcome": None,
+            }
+        status = advice.get("status") or ADVICE_STATUS_NO_BET
+        is_model_line = bool(advice.get("is_model_line"))
+        if status == ADVICE_STATUS_VALUE:
+            self._advice_status_tag = "positive"
+        elif status == ADVICE_STATUS_WAITING:
+            self._advice_status_tag = "model" if is_model_line else "waiting"
         else:
-            self.advice_verdict.configure(text="Нет оценки")
-            self.advice_outcome.configure(text="Нет доступных прогнозов.")
-            self.advice_details.configure(text="")
-            self.advice_probability.configure(text="")
-            self.advice_ev.configure(text="")
-            self.advice_stake.configure(text="")
-            self.advice_note.configure(text="")
-            self._advice_status_tag = "unpriced"
-            self._advice_ev_positive = False
-            self._apply_advice_theme()
+            self._advice_status_tag = "negative"
+        self._advice_ev_positive = (
+            status == ADVICE_STATUS_VALUE
+            and advice.get("ev") is not None
+            and advice["ev"] > 0
+        )
+        self.advice_status.configure(text=status)
+        self.advice_outcome.configure(
+            text=advice.get("outcome") or "Нет доступных прогнозов."
+        )
+        self.advice_win_condition.configure(
+            text=advice.get("win_condition") or ""
+        )
+        model_prob = advice.get("model_prob")
+        market_prob = advice.get("market_prob")
+        self._advice_probs = {"model": model_prob, "market": market_prob}
+        self.advice_prob_model.configure(
+            text=(
+                f"Модель  {model_prob * 100:.1f}%"
+                if model_prob is not None else "Модель  —"
+            )
+        )
+        self.advice_prob_market.configure(
+            text=(
+                f"Рынок (без маржи)  {market_prob * 100:.1f}%"
+                if market_prob is not None else "Рынок (без маржи)  —"
+            )
+        )
+        self._draw_probability_bar()
+        edge_pp = advice.get("edge_pp")
+        self.advice_edge.configure(
+            text=f"{edge_pp:+.1f} п.п." if edge_pp is not None else "п.п.  —",
+            text_color=(
+                self.app.theme_colors["positive"]
+                if edge_pp is not None and edge_pp > 0
+                else self.app.theme_colors["muted"]
+            ),
+        )
+        ev = advice.get("ev")
+        self.advice_ev.configure(
+            text=(
+                f"EV  {ev * 100:+.1f}%"
+                if ev is not None else "EV  —"
+            ),
+            text_color=(
+                self.app.theme_colors["positive"]
+                if ev is not None and ev > 0 else self.app.theme_colors["muted"]
+            ),
+        )
+        self.advice_ev_explanation.configure(
+            text=advice.get("ev_explanation") or ""
+        )
+        stake_percent = advice.get("stake_percent") or 0.0
+        stake_amount = advice.get("stake_amount")
+        if stake_amount is not None and stake_amount > 0:
+            stake_text = (
+                f"Рекомендуемая ставка: {self._format_rubles(stake_amount)} "
+                f"({stake_percent:.2f}% от банка)"
+            )
+        elif stake_percent > 0:
+            stake_text = (
+                f"Рекомендуемая ставка: {stake_percent:.2f}% от банка "
+                "(сумма —)"
+            )
+        else:
+            stake_text = "Ставка не рекомендуется"
+        self.advice_stake.configure(text=stake_text)
+        multiplier = advice.get("kelly_multiplier")
+        cap = advice.get("kelly_cap_fraction")
+        full_kelly = advice.get("full_kelly_fraction")
+        kelly_parts = ["Kelly стратегии:"]
+        if full_kelly is not None:
+            kelly_parts.append(f"полный {full_kelly * 100:.2f}%")
+        if multiplier is not None:
+            kelly_parts.append(f"{multiplier:g}×")
+        if cap is not None:
+            kelly_parts.append(f"лимит {cap * 100:.2f}%")
+        self.advice_kelly.configure(
+            text="  ·  ".join(kelly_parts) if len(kelly_parts) > 1 else ""
+        )
+        note = advice.get("reason") or ""
+        if is_model_line:
+            note = (
+                "Показана линия модели (fair odds): линия букмекера "
+                "недоступна, поэтому EV не рассчитывается. "
+                + note
+            ).strip()
+        deposit = advice.get("deposit")
+        if deposit is None:
+            note += " Укажите корректный депозит."
+        self.advice_note.configure(text=note.strip())
+        self.advice_factors_section.label.configure(
+            text="\n".join(
+                f"•  {factor}" for factor in advice.get("factors") or []
+            )
+            or "Числовых факторов расчёта недостаточно."
+        )
+        self.advice_reliability_section.label.configure(
+            text=self._format_reliability(advice)
+        )
+        self.advice_stake_section.label.configure(
+            text=self._format_stake_details(advice)
+        )
+        self._apply_advice_theme()
+
+    @staticmethod
+    def _format_reliability(advice):
+        lines = []
+        sample_count = advice.get("sample_count")
+        lines.append(
+            f"Завершённых наблюдений по рынку: {sample_count}"
+            if sample_count is not None
+            else "Завершённых наблюдений по рынку: нет данных"
+        )
+        brier = advice.get("brier")
+        lines.append(
+            f"Brier Score: {brier:.4f}"
+            if brier is not None else "Brier Score: —"
+        )
+        ece = advice.get("ece")
+        lines.append(f"ECE: {ece:.4f}" if ece is not None else "ECE: —")
+        lines.append(
+            "Калибровка: "
+            + (advice.get("calibration_status") or "нет данных")
+        )
+        uncertainty = advice.get("uncertainty_pp")
+        if uncertainty is not None:
+            lines.append(
+                f"Неопределённость вероятности (95%): ±{uncertainty:.1f} п.п."
+            )
+        else:
+            lines.append(
+                "Неопределённость вероятности: недостаточно данных"
+            )
+        return "\n".join(lines)
+
+    def _format_stake_details(self, advice):
+        lines = []
+        deposit = advice.get("deposit")
+        lines.append(
+            f"Банк (депозит): {self._format_rubles(deposit)}"
+            if deposit is not None else "Банк (депозит): не указан"
+        )
+        full_kelly = advice.get("full_kelly_fraction")
+        lines.append(
+            f"Полный Kelly: {full_kelly * 100:.2f}%"
+            if full_kelly is not None else "Полный Kelly: —"
+        )
+        multiplier = advice.get("kelly_multiplier")
+        if multiplier is not None:
+            lines.append(f"Доля Kelly стратегии: {multiplier:g}×")
+        cap = advice.get("kelly_cap_fraction")
+        if cap is not None:
+            lines.append(f"Верхнее ограничение (cap): {cap * 100:.2f}%")
+        stake_percent = advice.get("stake_percent") or 0.0
+        stake_amount = advice.get("stake_amount")
+        if stake_amount is not None and stake_amount > 0:
+            lines.append(
+                f"Итоговая ставка: {self._format_rubles(stake_amount)} "
+                f"({stake_percent:.2f}% от банка)"
+            )
+        else:
+            lines.append(
+                f"Итоговая ставка: 0 ₽ ({stake_percent:.2f}% от банка)"
+            )
+        return "\n".join(lines)
+
+    def _draw_probability_bar(self):
+        """Компактная шкала: полоса модели над полосой рынка без маржи."""
+        canvas = getattr(self, "advice_prob_canvas", None)
+        if canvas is None:
+            return
+        canvas.configure(background=self._hex("card"))
+        canvas.delete("all")
+        width = canvas.winfo_width()
+        if width <= 2:
+            width = 180
+        height = 30
+        bar_height = 9
+        model_prob = self._advice_probs.get("model")
+        market_prob = self._advice_probs.get("market")
+        if model_prob is None and market_prob is None:
+            canvas.create_text(
+                width / 2,
+                height / 2,
+                text="Вероятности недоступны",
+                font=(FONT_FAMILY, _tk_font_size(10)),
+                fill=self._hex("muted"),
+            )
+            return
+        track = self._hex("unpriced_badge")
+        for row, (probability, color) in enumerate((
+            (model_prob, "accent"),
+            (market_prob, "muted"),
+        )):
+            y0 = row * (bar_height + 6) + 3
+            canvas.create_rectangle(
+                0, y0, width, y0 + bar_height, fill=track, width=0
+            )
+            if probability is None:
+                continue
+            filled = max(
+                2, min(width, float(probability) * width)
+            )
+            canvas.create_rectangle(
+                0, y0, filled, y0 + bar_height,
+                fill=self._hex(color), width=0,
+            )
 
     def _apply_advice_theme(self):
         colors = self.app.theme_colors
@@ -1183,17 +1494,24 @@ class EventCardView:
                 colors["table"],
                 colors["border"],
             ),
+            "waiting": (
+                colors["warning"],
+                colors["unpriced_badge"],
+                colors["table"],
+                colors["border"],
+            ),
         }
-        verdict_color, verdict_background, advice_background, advice_border = (
-            status_colors[self._advice_status_tag]
+        (
+            status_color,
+            status_background,
+            advice_background,
+            advice_border,
+        ) = status_colors.get(
+            self._advice_status_tag, status_colors["unpriced"]
         )
-        self.advice_verdict.configure(
-            fg_color=verdict_background,
-            text_color=verdict_color,
-        )
-        self.advice_outcome.configure(
-            fg_color=colors["card"],
-            text_color=colors["text"],
+        self.advice_status.configure(
+            fg_color=status_background,
+            text_color=status_color,
         )
         self.advice_frame.configure(
             fg_color=advice_background,
@@ -1204,18 +1522,35 @@ class EventCardView:
             if self._advice_status_tag == "positive" else colors["text"]
         )
         self.advice_title.configure(text_color=advice_text)
+        self.advice_outcome.configure(text_color=advice_text)
         self.advice_stake.configure(text_color=advice_text)
-        for badge in (self.advice_details, self.advice_probability, self.advice_ev):
-            badge.configure(fg_color=colors["card"])
-        self.advice_details.configure(text_color=colors["text"])
-        self.advice_probability.configure(text_color=colors["text"])
+        self.advice_win_condition.configure(text_color=colors["muted"])
+        self.advice_prob_model.configure(text_color=colors["text"])
+        self.advice_prob_market.configure(text_color=colors["text"])
+        self.advice_edge.configure(
+            fg_color=colors["card"],
+            text_color=(
+                colors["positive"]
+                if self._advice_ev_positive else colors["muted"]
+            ),
+        )
+        self.advice_ev.configure(fg_color=colors["card"])
         self.advice_ev.configure(
             text_color=(
                 colors["positive"]
                 if self._advice_ev_positive else colors["muted"]
             )
         )
+        self.advice_ev_explanation.configure(text_color=colors["muted"])
+        self.advice_kelly.configure(text_color=colors["muted"])
         self.advice_note.configure(text_color=colors["muted"])
+        for section in (
+            self.advice_factors_section,
+            self.advice_reliability_section,
+            self.advice_stake_section,
+        ):
+            section.apply_theme(colors)
+        self._draw_probability_bar()
 
     def _update(self, card):
         deposit = self._parse_deposit(self.deposit_var.get())

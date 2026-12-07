@@ -88,7 +88,7 @@ def _build_db_config(environ):
 
 DB_CONFIG = _build_db_config(os.environ)
 
-APP_VERSION = "5.7.0"
+APP_VERSION = "5.8.0"
 
 # Страница поддержки проекта (Boosty). Открывается кнопкой в сайдбаре.
 SUPPORT_URL = "https://boosty.to"
@@ -107,7 +107,14 @@ SEASON_START_MONTH = {
 # Per-league overrides for leagues whose calendar differs from their
 # sport's default (keyed by the ESPN league code). MLS runs February
 # through December, unlike the European fall-spring football seasons.
+# NCAA hockey seasons open in October; Olympic tournaments follow the
+# calendar year (the 2026 Games fall in February), so their sweep starts
+# from January instead of the hockey default (September).
 SEASON_START_MONTH_BY_LEAGUE = {
     "soccer/usa.1": 2,
+    "hockey/mens-college-hockey": 10,
+    "hockey/womens-college-hockey": 10,
+    "hockey/olympics-mens-ice-hockey": 1,
+    "hockey/olympics-womens-ice-hockey": 1,
 }
 

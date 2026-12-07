@@ -131,7 +131,13 @@ NAVIGATION_SECTIONS = (
     (
         "hockey",
         "Хоккей",
-        (("NHL", "NHL"),),
+        (
+            ("NHL", "NHL"),
+            ("США. NCAA. Мужчины", "США. NCAA. Мужчины"),
+            ("США. NCAA. Женщины", "США. NCAA. Женщины"),
+            ("Олимпиада. Мужчины", "Олимпиада. Мужчины"),
+            ("Олимпиада. Женщины", "Олимпиада. Женщины"),
+        ),
     ),
     (
         "basketball",
@@ -3188,16 +3194,8 @@ class BettingAdvisorApp(ctk.CTk):
                 text_color=colors["text"],
             )
             widgets["advice_frame"].configure(
-                fg_color=colors["hero"], border_color=colors["hero_border"]
+                fg_color=colors["table"], border_color=colors["border"]
             )
-            widgets["advice_title"].configure(text_color=colors["hero_text"])
-            widgets["advice_stake"].configure(text_color=colors["hero_text"])
-            widgets["advice_details"].configure(
-                text_color=colors["text"]
-            )
-            for badge in widgets.get("advice_badges", ()):
-                badge.configure(fg_color=colors["card"])
-            widgets["advice_note"].configure(text_color=colors["muted"])
             widgets["apply_advice_theme"]()
             apply_market_theme = widgets.get("apply_market_theme")
             if callable(apply_market_theme):

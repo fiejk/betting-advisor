@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import calibration
+import model_evaluator
 from database import (
     clear_team_stats_cache,
     get_tennis_results,
@@ -2089,3 +2090,628 @@ def generate_markets(
         }
         for market_type, line, selection, probability in candidates
     ]
+
+
+# ---------------------------------------------------------------------------
+# Главный совет модели (v5.8.0): чистый слой расчётов между аналитикой и
+# карточкой события. build_main_advice собирает готовый объект совета из
+# существующих расчётов (analyze_match), калибровки (calibration), оценки
+# качества (model_evaluator) и базы осевших прогнозов (database) — GUI
+# только отображает поля объекта и не принимает решений сам.
+# ---------------------------------------------------------------------------
+
+# Статусы совета: VALUE — ставка подтверждена линией, EV и статистикой;
+# ОЖИДАНИЕ — перевес есть, но линия БК отсутствует/устарела или выборка
+# рынка ещё не набрана; НЕТ СТАВКИ — подходящих исходов с перевесом нет.
+ADVICE_STATUS_VALUE = "VALUE"
+ADVICE_STATUS_WAITING = "ОЖИДАНИЕ"
+ADVICE_STATUS_NO_BET = "НЕТ СТАВКИ"
+
+# Линия старше этого срока считается устаревшей: совет переходит в
+# ОЖИДАНИЕ, потому что коэффициент мог уже измениться.
+ODDS_STALENESS_HOURS = 24.0
+
+# Ниже такого числа завершённых прогнозов 95%-интервал Вильсона слишком
+# широк, чтобы честно называть «неопределённостью» — показываем
+# «недостаточно данных» вместо выдуманной точности.
+MIN_UNCERTAINTY_SAMPLE = 30
+
+# 95% двусторонний z-квантиль нормального распределения.
+_WILSON_Z = 1.959963984540054
+
+# Единицы измерения тоталов и фор по видам спорта (для текстов условий):
+# формы (1, 2, 5) для склонения числительных и глагол «набора» очков.
+_SCORE_UNIT_BY_SPORT = {
+    "football": (("гол", "гола", "голов"), "забито"),
+    "hockey": (("шайба", "шайбы", "шайб"), "заброшено"),
+    "basketball": (("очко", "очка", "очков"), "набрано"),
+    "tennis": (("гейм", "гейма", "геймов"), "сыграно"),
+}
+
+
+def _plural_ru(count, forms):
+    """Русское склонение существительного после числа (1/2/5 форм)."""
+    number = abs(int(count)) % 100
+    if 11 <= number <= 14:
+        return forms[2]
+    remainder = number % 10
+    if remainder == 1:
+        return forms[0]
+    if 2 <= remainder <= 4:
+        return forms[1]
+    return forms[2]
+
+
+def _genitive_ru(count, forms):
+    """Родительный падеж для «N или более …» / «не более N …»."""
+    number = abs(int(count))
+    if number % 10 == 1 and number % 100 != 11:
+        return forms[1]
+    return forms[2]
+
+
+def _is_positive_number(value):
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def _aware_datetime(value):
+    """Normalize a stored timestamp to an aware UTC datetime, or None."""
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def win_condition_text(
+    market_type, selection, line, sport="football",
+    home_team="", away_team="",
+):
+    """Человекочитаемое условие выигрыша выбранного исхода.
+
+    Текст строится строго из чисел расчёта (линия, выбор): никаких
+    шаблонных обещаний — только то, что должно случиться в матче.
+    """
+    unit, verb = _SCORE_UNIT_BY_SPORT.get(sport, _SCORE_UNIT_BY_SPORT["football"])
+    home_label = display_team_name(home_team) if home_team else "хозяев"
+    away_label = display_team_name(away_team) if away_team else "гостей"
+    regular_time = " в основное время" if sport == "hockey" else ""
+
+    if market_type == "moneyline":
+        if selection == "home":
+            return f"Победа {home_label} (П1){regular_time}"
+        if selection == "away":
+            return f"Победа {away_label} (П2){regular_time}"
+        if selection == "draw":
+            return "Матч завершится ничьей (Х)"
+        return None
+
+    if market_type == "total":
+        if selection not in {"over", "under"} or not _is_positive_number(line):
+            return None
+        if float(line).is_integer():
+            over_threshold = int(line) + 1
+            under_threshold = int(line)
+        else:
+            over_threshold = math.ceil(line)
+            under_threshold = math.floor(line)
+        if selection == "over":
+            return (
+                f"В матче будет {verb} {over_threshold} или более "
+                f"{_genitive_ru(over_threshold, unit)}"
+            )
+        return (
+            f"В матче будет {verb} не более "
+            f"{under_threshold} {_genitive_ru(under_threshold, unit)}"
+        )
+
+    if market_type == "spread":
+        if selection not in {"home", "away"} or not isinstance(line, (int, float)) \
+                or isinstance(line, bool) or not math.isfinite(line):
+            return None
+        team_label = home_label if selection == "home" else away_label
+        side = "Хозяева" if selection == "home" else "Гости"
+        if line < 0:
+            # Фора -1.5: победа с преимуществом больше 1.5, то есть в
+            # 2 и более единиц; фора -0.5 означает просто победу.
+            margin = math.floor(-line) + (0 if float(-line).is_integer() else 1)
+            if margin <= 1:
+                return f"{team_label} победит с учётом форы ({line:+g})"
+            return (
+                f"{team_label} победит с преимуществом "
+                f"в {margin} {_plural_ru(margin, unit)} и больше"
+            )
+        if line > 0:
+            return f"{side} не проиграют с учётом форы ({line:+g})"
+        return f"{side} не проиграют{regular_time}"
+
+    if market_type == "team_total":
+        if selection not in {
+            "home_over", "home_under", "away_over", "away_under"
+        } or not _is_positive_number(line):
+            return None
+        team_label = home_label if selection.startswith("home_") else away_label
+        is_over = selection.endswith("_over")
+        threshold = (
+            math.ceil(line) if not float(line).is_integer()
+            else int(line) + 1 if is_over else int(line)
+        )
+        if is_over:
+            return (
+                f"{verb.capitalize()} {team_label}: {threshold} или более "
+                f"{_genitive_ru(threshold, unit)}"
+            )
+        return (
+            f"{verb.capitalize()} {team_label}: не более "
+            f"{threshold} {_genitive_ru(threshold, unit)}"
+        )
+
+    if market_type == "both_teams_to_score":
+        if selection == "yes":
+            return "Обе команды забросят хотя бы по одной шайбе" \
+                if sport == "hockey" else "Обе команды забьют"
+        if selection == "no":
+            return "Хотя бы одна команда не забросит" \
+                if sport == "hockey" else "Хотя бы одна команда не забьёт"
+        return None
+
+    if market_type == "correct_score":
+        score = str(selection).strip()
+        if re.fullmatch(r"\s*\d+\s*:\s*\d+\s*", score):
+            return f"Матч завершится со счётом {score.replace(' ', '')}"
+        return None
+
+    return None
+
+
+def _ev_explanation(ev):
+    """Понятное пояснение EV: ожидаемая прибыль на 100 ед. оборота."""
+    if (
+        isinstance(ev, bool)
+        or not isinstance(ev, (int, float))
+        or not math.isfinite(ev)
+    ):
+        return None
+    return (
+        f"Ожидаемая прибыль {ev * 100:+.1f} ед. на каждые 100 ед. "
+        "оборота на дистанции"
+    )
+
+
+def _wilson_uncertainty_pp(probability, sample_count):
+    """95%-интервал Вильсона: половина ширины в процентных пунктах.
+
+    None, когда выборка слишком мала для честной оценки — вызывающий
+    код покажет «недостаточно данных» вместо выдуманной точности.
+    """
+    if (
+        isinstance(probability, bool)
+        or not isinstance(probability, (int, float))
+        or not math.isfinite(probability)
+        or not 0 <= probability <= 1
+        or isinstance(sample_count, bool)
+        or sample_count < MIN_UNCERTAINTY_SAMPLE
+    ):
+        return None
+    n = float(sample_count)
+    z = _WILSON_Z
+    denominator = 1.0 + z * z / n
+    centre = (probability + z * z / (2.0 * n)) / denominator
+    half_width = (
+        z
+        * math.sqrt(
+            probability * (1.0 - probability) / n
+            + z * z / (4.0 * n * n)
+        )
+        / denominator
+    )
+    return (centre - half_width, centre + half_width, half_width)
+
+
+def _default_reliability_loader(sport, market_type, model_prob, market_prob):
+    """Надёжность по связке (sport, market_type) из калибровки и базы.
+
+    Возвращает число завершённых наблюдений, Brier Score и ECE сырых
+    модельных вероятностей на этой выборке, статус калибровки
+    (холодный старт / активный stacking / fallback к рынку) и
+    неопределённость итоговой вероятности. Любой сбой базы даёт
+    честное «нет данных», а не нулевую выборку-обманку.
+    """
+    try:
+        samples = _ensemble_calibrator._load_samples(sport, market_type)
+    except Exception:
+        logger.debug(
+            "Не удалось загрузить осевшие прогнозы для %s/%s",
+            sport, market_type, exc_info=True,
+        )
+        samples = []
+
+    reliability = {
+        "sample_count": len(samples),
+        "brier": None,
+        "ece": None,
+        "calibration_status": None,
+        "uncertainty": None,
+        "uncertainty_pp": None,
+    }
+    if samples:
+        try:
+            metrics = model_evaluator.evaluate_probability_set(
+                [sample[0] for sample in samples],
+                [sample[2] for sample in samples],
+            )
+            reliability["brier"] = metrics["brier"]
+            reliability["ece"] = metrics["ece"]
+        except Exception:
+            logger.debug(
+                "Не удалось рассчитать метрики для %s/%s",
+                sport, market_type, exc_info=True,
+            )
+
+    has_model_prob = _is_probability(model_prob)
+    has_market_prob = _is_probability(market_prob)
+    if has_model_prob and has_market_prob:
+        try:
+            _, source = calibration.ensemble_probability(
+                model_prob, market_prob, samples
+            )
+        except Exception:
+            source = "fallback"
+        if len(samples) < calibration.MIN_TRAINING_SAMPLE:
+            reliability["calibration_status"] = "холодный старт"
+        elif source in {"stacking", "blended"}:
+            reliability["calibration_status"] = "активный stacking"
+        else:
+            reliability["calibration_status"] = "fallback к рынку"
+        uncertainty = _wilson_uncertainty_pp(
+            float(model_prob), len(samples)
+        )
+        if uncertainty is not None:
+            reliability["uncertainty"] = uncertainty
+            reliability["uncertainty_pp"] = uncertainty[2]
+    return reliability
+
+
+def _pick_main_advice_market(markets):
+    """Основной рынок совета: максимум EV, иначе максимум модельной вероятности."""
+    candidates = [
+        market for market in markets if _is_probability(market.get("model_prob"))
+    ]
+    if not candidates:
+        return None
+    priced = [
+        market for market in candidates
+        if _is_positive_number(market.get("ev")) or (
+            isinstance(market.get("ev"), (int, float))
+            and not isinstance(market.get("ev"), bool)
+            and math.isfinite(market["ev"])
+        )
+    ]
+    if priced:
+        return max(priced, key=lambda market: market["ev"])
+    return max(
+        candidates,
+        key=lambda market: (
+            market.get("model_prob"),
+            market.get("odds") if _is_positive_number(market.get("odds")) else 0,
+        ),
+    )
+
+
+def build_main_advice(
+    markets,
+    focus_market=None,
+    sport=None,
+    home_team="",
+    away_team="",
+    strategy_mode=None,
+    deposit=None,
+    current_time=None,
+    reliability_loader=None,
+):
+    """Готовый объект главного совета для карточки события.
+
+    Собирает статус (VALUE / ОЖИДАНИЕ / НЕТ СТАВКИ), исход с условием
+    выигрыша, линию БК со свежестью, вероятности модели и рынка без
+    маржи с перевесом в п.п., EV с пояснением, расчёт ставки по Kelly
+    стратегии, надёжность калибровки и реальные факторы выбора.
+    Функция чистая относительно GUI: все решения приняты здесь.
+    """
+    if strategy_mode is None:
+        strategy_mode = load_user_settings()["strategy_mode"]
+    preset = STRATEGY_PRESETS.get(strategy_mode)
+    if preset is None:
+        raise ValueError(f"Неизвестный режим стратегии: {strategy_mode}")
+    now = _aware_datetime(current_time) if current_time is not None else None
+    now = now or datetime.now(timezone.utc)
+    loader = reliability_loader or _default_reliability_loader
+
+    if markets and focus_market in markets:
+        market = focus_market
+    else:
+        market = _pick_main_advice_market(markets or [])
+
+    advice = {
+        "status": ADVICE_STATUS_NO_BET,
+        "reason": "Нет доступных рынков с оценкой модели.",
+        "match_name": (
+            f"{display_team_name(home_team)} — {display_team_name(away_team)}"
+            if home_team and away_team else None
+        ),
+        "outcome": None,
+        "win_condition": None,
+        "odds": None,
+        "odds_source": None,
+        "odds_updated_at": None,
+        "odds_stale": True,
+        "is_model_line": True,
+        "model_prob": None,
+        "raw_model_prob": None,
+        "market_prob": None,
+        "edge_pp": None,
+        "ev": None,
+        "ev_explanation": None,
+        "deposit": None,
+        "full_kelly_fraction": None,
+        "kelly_multiplier": preset["kelly_multiplier"],
+        "kelly_cap_fraction": preset["max_fraction"],
+        "stake_fraction": 0.0,
+        "stake_percent": 0.0,
+        "stake_amount": None,
+        "sample_count": None,
+        "brier": None,
+        "ece": None,
+        "calibration_status": None,
+        "uncertainty_pp": None,
+        "uncertainty": None,
+        "factors": [],
+        "market_type": None,
+        "market_line": None,
+        "selection": None,
+        "bookmaker": None,
+        "verdict": None,
+    }
+    if market is None:
+        return advice
+
+    advice.update({
+        "outcome": market.get("outcome"),
+        "market_type": market.get("market_type"),
+        "market_line": (
+            float(market["market_line"])
+            if isinstance(market.get("market_line"), (int, float))
+            and not isinstance(market.get("market_line"), bool)
+            else None
+        ),
+        "selection": market.get("selection"),
+        "bookmaker": market.get("bookmaker"),
+        "verdict": market.get("verdict"),
+    })
+    advice["win_condition"] = win_condition_text(
+        advice["market_type"],
+        advice["selection"],
+        advice["market_line"],
+        sport or "football",
+        home_team,
+        away_team,
+    )
+
+    odds = market.get("odds")
+    odds_valid = _is_positive_number(odds)
+    bookmaker = market.get("bookmaker")
+    is_model_line = (
+        bool(market.get("is_model_line"))
+        or not odds_valid
+        or bookmaker == MODEL_LINE_BOOKMAKER
+    )
+    updated_at = _aware_datetime(market.get("last_updated_at"))
+    odds_stale = (
+        is_model_line
+        or updated_at is None
+        or (now - updated_at).total_seconds() > ODDS_STALENESS_HOURS * 3600.0
+    )
+    advice.update({
+        "odds": float(odds) if odds_valid else None,
+        "odds_source": None if is_model_line else bookmaker,
+        "odds_updated_at": updated_at,
+        "odds_stale": odds_stale,
+        "is_model_line": is_model_line,
+    })
+
+    model_prob = market.get("model_prob")
+    raw_model_prob = market.get("raw_model_prob")
+    if not _is_probability(raw_model_prob):
+        raw_model_prob = model_prob
+    market_prob = market.get("market_prob")
+    edge_pp = None
+    if _is_probability(model_prob) and _is_probability(market_prob):
+        edge_pp = (float(model_prob) - float(market_prob)) * 100.0
+    advice.update({
+        "model_prob": float(model_prob) if _is_probability(model_prob) else None,
+        "raw_model_prob": (
+            float(raw_model_prob) if _is_probability(raw_model_prob) else None
+        ),
+        "market_prob": (
+            float(market_prob) if _is_probability(market_prob) else None
+        ),
+        "edge_pp": edge_pp,
+    })
+
+    ev = market.get("ev")
+    ev_valid = (
+        not isinstance(ev, bool)
+        and isinstance(ev, (int, float))
+        and math.isfinite(ev)
+    )
+    advice["ev"] = float(ev) if ev_valid else None
+    advice["ev_explanation"] = _ev_explanation(ev) if ev_valid else None
+
+    stake_fraction = recommended_kelly_fraction(
+        model_prob,
+        odds if odds_valid else 0.0,
+        strategy_mode=strategy_mode,
+        expected_value=advice["ev"],
+    )
+    full_kelly = None
+    if odds_valid and advice["ev"] is not None and float(odds) > 1.0:
+        full_kelly = advice["ev"] / (float(odds) - 1.0)
+    advice["full_kelly_fraction"] = full_kelly
+    advice["stake_fraction"] = stake_fraction
+    advice["stake_percent"] = stake_fraction * 100.0
+    if (
+        isinstance(deposit, (int, float))
+        and not isinstance(deposit, bool)
+        and math.isfinite(deposit)
+        and deposit >= 0
+    ):
+        advice["deposit"] = float(deposit)
+        advice["stake_amount"] = float(deposit) * stake_fraction
+
+    reliability = loader(
+        sport or "football",
+        advice["market_type"],
+        advice["model_prob"],
+        advice["market_prob"],
+    )
+    advice["sample_count"] = reliability.get("sample_count")
+    advice["brier"] = reliability.get("brier")
+    advice["ece"] = reliability.get("ece")
+    advice["calibration_status"] = reliability.get("calibration_status")
+    advice["uncertainty"] = reliability.get("uncertainty")
+    advice["uncertainty_pp"] = reliability.get("uncertainty_pp")
+
+    advice["factors"] = _advice_factors(advice, market, sport or "football")
+
+    sufficient_samples = (
+        advice["sample_count"] is not None
+        and advice["sample_count"] >= calibration.MIN_TRAINING_SAMPLE
+    )
+    ev_qualifies = (
+        advice["ev"] is not None
+        and advice["ev"] > 0
+        and (
+            advice["ev"] >= preset["min_ev"]
+            if preset["inclusive"]
+            else advice["ev"] > preset["min_ev"]
+        )
+    )
+
+    if advice["model_prob"] is None:
+        advice["status"] = ADVICE_STATUS_NO_BET
+        advice["reason"] = (
+            "Недостаточно данных для оценки вероятности выбранного исхода."
+        )
+    elif (
+        not is_model_line
+        and not odds_stale
+        and ev_qualifies
+        and sufficient_samples
+    ):
+        advice["status"] = ADVICE_STATUS_VALUE
+        advice["reason"] = (
+            "Актуальная линия БК, положительный EV выше порога стратегии "
+            f"и достаточно наблюдений по рынку ({advice['sample_count']})."
+        )
+    elif ev_qualifies or advice["ev"] is None:
+        advice["status"] = ADVICE_STATUS_WAITING
+        if is_model_line:
+            advice["reason"] = (
+                "Линия букмекера недоступна — показана линия модели; "
+                "ставка не подтверждена рынком."
+            )
+        elif odds_stale:
+            advice["reason"] = (
+                "Линия БК устарела или не обновлялась более "
+                f"{ODDS_STALENESS_HOURS:g} ч — ожидается свежая котировка."
+            )
+        elif not sufficient_samples:
+            advice["reason"] = (
+                "Недостаточно завершённых наблюдений по рынку "
+                f"({advice['sample_count']} из "
+                f"{calibration.MIN_TRAINING_SAMPLE}) — преимущество модели "
+                "пока статистически не подтверждено."
+            )
+        else:
+            advice["reason"] = "Ожидание подтверждения данных."
+    else:
+        advice["status"] = ADVICE_STATUS_NO_BET
+        advice["reason"] = (
+            "Подходящих исходов с перевесом нет: EV "
+            f"{advice['ev'] * 100:+.1f}% не превышает порог стратегии "
+            f"{preset['min_ev'] * 100:+.1f}%."
+        )
+    return advice
+
+
+def _advice_factors(advice, market, sport):
+    """Реальные числовые факторы выбора исхода (без выдуманных фраз).
+
+    Включает только цифры, фактически участвовавшие в расчёте: ожидаемый
+    счёт модели, сравнение с рынком без маржи, маржу линии, EV и долю
+    возврата (push). Показатели, которых в расчёте нет (Эло, форма,
+    H2H), здесь не выдумываются.
+    """
+    factors = []
+    expected_home = market.get("expected_home_score")
+    expected_away = market.get("expected_away_score")
+    if (
+        _is_positive_number(expected_home)
+        and _is_positive_number(expected_away)
+    ):
+        margin = float(expected_home) - float(expected_away)
+        factors.append(
+            f"Ожидаемый счёт модели: {expected_home:.2f} — "
+            f"{expected_away:.2f} (разница {margin:+.2f})"
+        )
+    if advice["model_prob"] is not None:
+        market_text = (
+            f" против рынка без маржи {advice['market_prob'] * 100:.1f}%"
+            if advice["market_prob"] is not None else ""
+        )
+        edge_text = (
+            f" (перевес {advice['edge_pp']:+.1f} п.п.)"
+            if advice["edge_pp"] is not None else ""
+        )
+        factors.append(
+            f"Вероятность модели {advice['model_prob'] * 100:.1f}%"
+            f"{market_text}{edge_text}"
+        )
+    market_margin = market.get("market_margin")
+    if (
+        not isinstance(market_margin, bool)
+        and isinstance(market_margin, (int, float))
+        and math.isfinite(market_margin)
+        and market_margin > 0
+    ):
+        factors.append(f"Маржа линии букмекера: {market_margin * 100:.1f}%")
+    push_prob = market.get("push_prob")
+    if (
+        not isinstance(push_prob, bool)
+        and isinstance(push_prob, (int, float))
+        and math.isfinite(push_prob)
+        and push_prob > 0
+    ):
+        factors.append(f"Доля возврата (push): {push_prob * 100:.1f}%")
+    if advice["odds"] is not None:
+        if advice["ev"] is not None:
+            factors.append(
+                f"EV при коэффициенте {advice['odds']:.2f}: "
+                f"{advice['ev'] * 100:+.1f}%"
+            )
+        else:
+            factors.append(f"Коэффициент исхода: {advice['odds']:.2f}")
+    if advice.get("is_model_line") is False and advice.get("odds_source"):
+        factors.append(f"Источник линии: {advice['odds_source']}")
+    return factors
