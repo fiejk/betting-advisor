@@ -1,0 +1,104 @@
+# Автоматическая сборка релизов Betting Advisor для трёх ОС.
+#
+# Запускается при публикации релиза или вручную (workflow_dispatch).
+# На каждой платформе выполняется pyinstaller по общему build_exe.spec,
+# готовый пакет переименовывается и прикрепляется к релизу:
+#   - windows-latest: BettingAdvisor_v<версия>_Windows.exe
+#   - macos-latest:   BettingAdvisor_v<версия>_macOS.zip (из .app-бандла)
+#   - ubuntu-latest:  BettingAdvisor_v<версия>_Linux.tar.gz
+name: Release builds
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: BettingAdvisor_Windows.exe
+          - os: macos-latest
+            artifact: BettingAdvisor_macOS.zip
+          - os: ubuntu-latest
+            artifact: BettingAdvisor_Linux.tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Tkinter для Linux: в интерпретаторе setup-python нет привязки _tkinter.
+      # GUI-тестам (ThemeApplyTests и др.) нужен дисплей: на ubuntu-latest
+      # его нет, поэтому ставим xvfb и запускаем тесты через виртуальный экран.
+      - name: Install python3-tk and xvfb (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-build.txt
+
+      - name: Run unit tests (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -B -m unittest -v
+
+      - name: Run unit tests (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: python -B -m unittest -v
+
+      - name: Resolve version
+        shell: bash
+        run: echo "VERSION=$(python -c 'import config; print(config.APP_VERSION)')" >> "$GITHUB_ENV"
+
+      - name: Build with PyInstaller
+        run: pyinstaller --clean --noconfirm build_exe.spec
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Move-Item "dist/BettingAdvisor_v${env:VERSION}.exe" "dist/BettingAdvisor_v${env:VERSION}_Windows.exe"
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/BettingAdvisor_v${VERSION}.app" \
+            "dist/BettingAdvisor_v${VERSION}_macOS.zip"
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf "dist/BettingAdvisor_v${VERSION}_Linux.tar.gz" \
+            -C dist "BettingAdvisor_v${VERSION}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.tar.gz
