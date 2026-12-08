@@ -1246,6 +1246,11 @@ class ESPNCollectorTests(unittest.TestCase):
                 return_value=[],
             ),
             patch.object(
+                odds_collector.tennis_provider,
+                "fetch_tennis_explorer_matches",
+                return_value=[],
+            ),
+            patch.object(
                 odds_collector.requests,
                 "Session",
                 return_value=Mock(),
@@ -1260,7 +1265,8 @@ class ESPNCollectorTests(unittest.TestCase):
             )
 
         # The barrier round-trip requires eight concurrent workers, and
-        # each of them opens its own thread-local session.
+        # each of them opens its own thread-local session. Tennis
+        # Explorer пробуется вне этого пула и здесь отключён.
         self.assertEqual(session_factory.call_count, 8)
 
     def test_upcoming_fetch_uses_one_inclusive_date_range_per_league(self):
@@ -1283,7 +1289,10 @@ class ESPNCollectorTests(unittest.TestCase):
         self.assertEqual(league, "hockey/nhl")
         self.assertEqual(end - start, timedelta(days=5))
 
-    def test_upcoming_tennis_fetch_widens_window_to_thirty_days(self):
+    def test_upcoming_tennis_fetch_probes_two_days_not_thirty(self):
+        # ESPN не отдаёт теннисные матчи с участниками: расписание тянет
+        # Tennis Explorer, поэтому от ESPN достаточно проверочного окна
+        # сегодня/завтра вместо 31 посуточного запроса.
         fetch = Mock(return_value=[])
         with (
             patch.object(odds_collector, "_fetch_events", fetch),
@@ -1301,7 +1310,7 @@ class ESPNCollectorTests(unittest.TestCase):
         fetch.assert_called_once()
         league, start, _session, end = fetch.call_args.args
         self.assertEqual(league, "tennis/atp")
-        self.assertEqual(end - start, timedelta(days=30))
+        self.assertEqual(end - start, timedelta(days=1))
 
     def test_upcoming_fetch_defaults_to_a_fourteen_day_window(self):
         fetch = Mock(return_value=[])
@@ -3660,21 +3669,25 @@ class SourceHealthTests(unittest.TestCase):
         source_health.record(source_health.DATABASE, False, fail_at)
         snapshot = source_health.snapshot()
 
+        self.assertTrue(snapshot[source_health.ESPN]["ok"])
         self.assertEqual(
-            snapshot[source_health.ESPN],
-            {"ok": True, "at": ok_at},
+            snapshot[source_health.ESPN]["last_attempt"], ok_at
         )
         self.assertEqual(
-            snapshot[source_health.DATABASE],
-            {"ok": False, "at": fail_at},
+            snapshot[source_health.ESPN]["last_success"], ok_at
         )
+        self.assertFalse(snapshot[source_health.DATABASE]["ok"])
+        self.assertEqual(
+            snapshot[source_health.DATABASE]["last_attempt"], fail_at
+        )
+        self.assertIsNone(snapshot[source_health.DATABASE]["last_success"])
 
     def test_naive_moments_are_treated_as_utc(self):
         source_health.record(
             source_health.DATABASE, True, datetime(2026, 12, 5, 14, 0)
         )
         self.assertEqual(
-            source_health.snapshot()[source_health.DATABASE]["at"],
+            source_health.snapshot()[source_health.DATABASE]["last_attempt"],
             datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc),
         )
 
@@ -4609,6 +4622,12 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
         view.advice_reliability_section = SimpleNamespace(
             label=Mock(), apply_theme=Mock()
         )
+        view.advice_confident_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_doubts_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
         view.advice_stake_section = SimpleNamespace(
             label=Mock(), apply_theme=Mock()
         )
@@ -4656,7 +4675,7 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
             "ece": 0.03,
             "calibration_status": "активный stacking",
             "uncertainty": None,
-            "uncertainty_pp": 9.8,
+            "uncertainty_pp": 3.0,
         }
 
         with patch.object(
@@ -5212,7 +5231,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 version = connection.execute(
                     "SELECT MAX(version) FROM schema_version"
                 ).fetchone()[0]
-                self.assertEqual(version, 10)
+                self.assertEqual(version, 11)
             finally:
                 connection.close()
 
@@ -5957,7 +5976,7 @@ class ModelLineTests(unittest.TestCase):
         with patch.object(
             predictor, "_ufc_statistics_probability", return_value=0.571
         ):
-            display_rows, event_cards, signals = (
+            display_rows, event_cards, signals, analysis = (
                 app._build_match_views(
                     [self._match()], {}, "balanced"
                 )
@@ -6010,6 +6029,12 @@ class ModelLineTests(unittest.TestCase):
             label=Mock(), apply_theme=Mock()
         )
         view.advice_reliability_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_confident_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_doubts_section = SimpleNamespace(
             label=Mock(), apply_theme=Mock()
         )
         view.advice_stake_section = SimpleNamespace(
@@ -6506,7 +6531,7 @@ class MigrationV8Tests(unittest.TestCase):
             self.assertIn("market_prob", columns)
             self.assertIn("closing_odds", columns)
             self.assertIn("model_version", columns)
-            self.assertEqual(version, 10)
+            self.assertEqual(version, 11)
 
     def test_v7_database_migrates_without_losing_rows(self):
         with TemporaryDirectory() as tmp:
@@ -6583,7 +6608,7 @@ class MigrationV8Tests(unittest.TestCase):
                     columns,
                 )
                 self.assertEqual(kept, [(2.0, 0.6, "won")])
-                self.assertEqual(version, 10)
+                self.assertEqual(version, 11)
             finally:
                 os.environ.pop("BETTING_ADVISOR_DB", None)
                 database.close_connection_pool()
@@ -6606,7 +6631,7 @@ class MigrationV8Tests(unittest.TestCase):
                 "model_prob": 0.57,
                 "raw_model_prob": 0.55,
                 "market_prob": 0.58,
-                "model_version": "market-aware-ensemble-5.6.0",
+                "model_version": "market-aware-ensemble-6.0.0",
                 "ev": 0.083,
                 "verdict": "✅ СТАВИТЬ",
             }])
@@ -6621,7 +6646,7 @@ class MigrationV8Tests(unittest.TestCase):
                 conn.close()
             self.assertEqual(
                 row,
-                (0.55, 0.58, "market-aware-ensemble-5.6.0", None),
+                (0.55, 0.58, "market-aware-ensemble-6.0.0", None),
             )
 
     def test_update_closing_odds_updates_only_pending_future_predictions(
@@ -6644,7 +6669,7 @@ class MigrationV8Tests(unittest.TestCase):
                 "model_prob": 0.57,
                 "raw_model_prob": 0.55,
                 "market_prob": 0.58,
-                "model_version": "market-aware-ensemble-5.6.0",
+                "model_version": "market-aware-ensemble-6.0.0",
                 "ev": 0.083,
                 "verdict": "✅ СТАВИТЬ",
             }
@@ -6777,7 +6802,7 @@ class BacktestSplitTests(unittest.TestCase):
                 "raw_model_prob": 0.5,
                 "market_prob": 0.5,
                 "closing_odds": None,
-                "model_version": "market-aware-ensemble-5.6.0",
+                "model_version": "market-aware-ensemble-6.0.0",
                 "market_type": "moneyline",
                 "sport": "football",
             }
@@ -7158,7 +7183,7 @@ class MainAdviceModelTests(unittest.TestCase):
                 "активный stacking" if sample_count else None
             ),
             "uncertainty": None,
-            "uncertainty_pp": 9.8 if sample_count >= 30 else None,
+            "uncertainty_pp": 3.0 if sample_count >= 30 else None,
         }
         reliability.update(overrides)
         return reliability
@@ -7175,6 +7200,9 @@ class MainAdviceModelTests(unittest.TestCase):
         kwargs.setdefault("away_team", "Toronto Maple Leafs")
         kwargs.setdefault("strategy_mode", "balanced")
         kwargs.setdefault("deposit", 5000.0)
+        # Статус качества рынка задан явно: unit-тесты совета не зависят
+        # от состояния analysis_log реальной базы.
+        kwargs.setdefault("market_status", "ok")
         return predictor.build_main_advice(
             markets, focus_market=focus_market, **kwargs
         )
@@ -7200,7 +7228,7 @@ class MainAdviceModelTests(unittest.TestCase):
 
         self.assertEqual(advice["status"], "ОЖИДАНИЕ")
         self.assertTrue(advice["odds_stale"])
-        self.assertIn("устарела", advice["reason"])
+        self.assertIn("устарел", advice["reason"])
 
     def test_waiting_status_with_only_model_line(self):
         advice = self._advice([self._market(
@@ -7211,7 +7239,7 @@ class MainAdviceModelTests(unittest.TestCase):
         self.assertEqual(advice["status"], "ОЖИДАНИЕ")
         self.assertTrue(advice["is_model_line"])
         self.assertIsNone(advice["odds_source"])
-        self.assertIn("линия модели", advice["reason"])
+        self.assertIn("линии модели", advice["reason"])
 
     def test_waiting_status_with_insufficient_samples(self):
         advice = self._advice(
@@ -7219,14 +7247,14 @@ class MainAdviceModelTests(unittest.TestCase):
         )
 
         self.assertEqual(advice["status"], "ОЖИДАНИЕ")
-        self.assertIn("Недостаточно завершённых наблюдений", advice["reason"])
+        self.assertIn("Мало наблюдений по рынку", advice["reason"])
         self.assertIn("10 из 50", advice["reason"])
 
     def test_no_bet_status_when_ev_below_strategy_threshold(self):
         advice = self._advice([self._market(ev=0.01)])
 
         self.assertEqual(advice["status"], "НЕТ СТАВКИ")
-        self.assertIn("перевес", advice["reason"].lower())
+        self.assertIn("порога стратегии", advice["reason"])
 
     def test_no_bet_status_without_markets(self):
         advice = self._advice([])
@@ -7331,7 +7359,7 @@ class MainAdviceModelTests(unittest.TestCase):
         self.assertAlmostEqual(advice["brier"], 0.19, places=9)
         self.assertAlmostEqual(advice["ece"], 0.03, places=9)
         self.assertEqual(advice["calibration_status"], "активный stacking")
-        self.assertAlmostEqual(advice["uncertainty_pp"], 9.8, places=9)
+        self.assertAlmostEqual(advice["uncertainty_pp"], 3.0, places=9)
 
     def test_wilson_uncertainty_needs_a_minimum_sample(self):
         self.assertIsNone(predictor._wilson_uncertainty_pp(0.6, 10))
@@ -7422,6 +7450,12 @@ class MainAdviceCardTests(unittest.TestCase):
         view.advice_reliability_section = SimpleNamespace(
             label=Mock(), apply_theme=Mock()
         )
+        view.advice_confident_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
+        view.advice_doubts_section = SimpleNamespace(
+            label=Mock(), apply_theme=Mock()
+        )
         view.advice_stake_section = SimpleNamespace(
             label=Mock(), apply_theme=Mock()
         )
@@ -7453,7 +7487,7 @@ class MainAdviceCardTests(unittest.TestCase):
             "ece": 0.03,
             "calibration_status": "активный stacking",
             "uncertainty": None,
-            "uncertainty_pp": 9.8,
+            "uncertainty_pp": 3.0,
         }
 
         with patch.object(
@@ -7476,7 +7510,7 @@ class MainAdviceCardTests(unittest.TestCase):
         self.assertIn("Brier Score: 0.1900", reliability_text)
         self.assertIn("ECE: 0.0300", reliability_text)
         self.assertIn("Калибровка: активный stacking", reliability_text)
-        self.assertIn("±9.8 п.п.", reliability_text)
+        self.assertIn("±3.0 п.п.", reliability_text)
         stake_text = (
             view.advice_stake_section.label.configure.call_args[1]["text"]
         )
@@ -7547,6 +7581,94 @@ class MainAdviceCardTests(unittest.TestCase):
         self.assertTrue(any(
             "Вероятности недоступны" == text for text in texts
         ))
+
+
+class GuiLoadCompletionTests(unittest.TestCase):
+    """Обработчик завершения загрузки: MODEL_VERSION попадает в analysis_log.
+
+    Регрессия NameError 'MODEL_VERSION' в gui._build_match_views: тест
+    реально вызывает сборку представлений на временной БД и сохранение
+    кандидатов, где записывается версия модели.
+    """
+
+    @staticmethod
+    def _goal_stats():
+        return [
+            {"team_role": "home_team", "venue": "home", "match_count": 5,
+             "goals_for_avg": 2.0, "goals_against_avg": 1.0,
+             "league_home_avg": 1.5, "league_away_avg": 1.2},
+            {"team_role": "home_team", "venue": "away", "match_count": 5,
+             "goals_for_avg": 1.4, "goals_against_avg": 1.3,
+             "league_home_avg": 1.5, "league_away_avg": 1.2},
+            {"team_role": "away_team", "venue": "home", "match_count": 5,
+             "goals_for_avg": 1.6, "goals_against_avg": 1.1,
+             "league_home_avg": 1.5, "league_away_avg": 1.2},
+            {"team_role": "away_team", "venue": "away", "match_count": 5,
+             "goals_for_avg": 0.9, "goals_against_avg": 1.7,
+             "league_home_avg": 1.5, "league_away_avg": 1.2},
+        ]
+
+    def test_analysis_candidates_carry_model_version(self):
+        with _temp_database():
+            now = datetime.now(timezone.utc)
+            match_date = now + timedelta(hours=10)
+            database.save_current_matches([(
+                "g1", "football", "Англия. Премьер-лига", match_date,
+                "Arsenal", "Chelsea", "10-2", "8-3", now,
+            )])
+            database.save_current_odds([
+                ("g1", "football", match_date, "Arsenal", "Chelsea",
+                 "espn", "ESPN", "moneyline", 0.0, "home", 2.5, now,
+                 "Англия. Премьер-лига"),
+                ("g1", "football", match_date, "Arsenal", "Chelsea",
+                 "espn", "ESPN", "moneyline", 0.0, "draw", 3.2, now,
+                 "Англия. Премьер-лига"),
+                ("g1", "football", match_date, "Arsenal", "Chelsea",
+                 "espn", "ESPN", "moneyline", 0.0, "away", 2.9, now,
+                 "Англия. Премьер-лига"),
+            ])
+            app = object.__new__(gui.BettingAdvisorApp)
+            app._cancel_event = None
+            app.settings = {"strategy_mode": "balanced"}
+            matches = database.get_upcoming_matches(limit=10)
+            self.assertEqual(len(matches), 1)
+
+            predictor._score_matrix_cache.clear()
+            with patch.object(
+                predictor, "get_team_goal_stats",
+                return_value=self._goal_stats(),
+            ):
+                grouped_quotes, _warnings = app._load_grouped_quotes()
+                display_rows, event_cards, signals, candidates = (
+                    app._build_match_views(
+                        matches, grouped_quotes, "balanced",
+                    )
+                )
+
+            self.assertTrue(display_rows)
+            self.assertTrue(event_cards)
+            self.assertTrue(candidates)
+            # Именно то место, где использовался неимпортированный
+            # MODEL_VERSION, — теперь версия модели доходит до записи.
+            self.assertEqual(
+                {c["model_version"] for c in candidates},
+                {predictor.MODEL_VERSION},
+            )
+            self.assertEqual(
+                {c["model_version"] for c in candidates},
+                {"market-aware-ensemble-6.0.0"},
+            )
+            # Запись в БД с версией модели проходит без ошибок.
+            self.assertEqual(
+                database.save_analysis_candidates(candidates),
+                len(candidates),
+            )
+
+    def test_gui_imports_model_version_from_predictor(self):
+        self.assertEqual(
+            gui.MODEL_VERSION, "market-aware-ensemble-6.0.0"
+        )
+        self.assertIs(gui.MODEL_VERSION, predictor.MODEL_VERSION)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ read, which keeps the previous PostgreSQL (TIMESTAMPTZ) semantics.
 import atexit
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from functools import lru_cache
+import json
 import logging
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from config import SEASON_START_MONTH, get_app_data_dir
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 10
+_SCHEMA_VERSION = 11
 
 # v8: market-aware ensemble columns of predictions_history. Applied with a
 # guarded ALTER TABLE so existing v7 databases keep their rows intact.
@@ -38,6 +39,19 @@ _V8_PREDICTION_COLUMNS = (
 # v9: chess (Lichess) collection was removed in v5.7.0. No columns change;
 # historical rows with sport = 'chess' stay in the database but are
 # excluded from accuracy reports and ensemble training by query filters.
+
+# v11: strict admission audit trail of predictions_history. Every analyzed
+# top signal is stored with its admission outcome, not only accepted bets:
+# calibration and degradation monitoring need the rejected candidates too.
+# All columns are nullable — old rows keep their values untouched.
+_V11_PREDICTION_COLUMNS = (
+    ("advice_status", "TEXT"),
+    ("rejection_reasons", "TEXT"),
+    ("uncertainty_pp", "REAL"),
+    ("confidence_level", "TEXT"),
+    ("uncertainty", "TEXT"),
+    ("stake_fraction", "REAL"),
+)
 
 _MEMORY_CONNECTION = None
 _DB_INITIALIZED = False
@@ -320,6 +334,38 @@ def _create_schema(cur):
         )
     """)
     cur.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sport TEXT NOT NULL,
+            league_name TEXT NOT NULL DEFAULT 'Unknown',
+            external_event_id TEXT,
+            match_date TIMESTAMP NOT NULL,
+            home_team TEXT NOT NULL,
+            away_team TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            market_line REAL NOT NULL DEFAULT 0,
+            selection TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            bookmaker TEXT,
+            odds REAL,
+            model_prob REAL,
+            raw_model_prob REAL,
+            market_prob REAL,
+            closing_odds REAL,
+            advice_status TEXT,
+            rejection_reasons TEXT,
+            confidence_level TEXT,
+            uncertainty_pp REAL,
+            ev REAL,
+            model_version TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            home_score INTEGER,
+            away_score INTEGER,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            settled_at TIMESTAMP
+        )
+    """)
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS collection_progress (
             league_code TEXT PRIMARY KEY,
             collected_through DATE NOT NULL,
@@ -363,6 +409,34 @@ def _create_schema(cur):
             market_type, market_line, selection
         )
         WHERE external_event_id IS NULL
+    """)
+    # analysis_log: один кандидат на событие/матч + рынок/линию/выбор.
+    # ON CONFLICT DO NOTHING в save_analysis_candidates опирается на
+    # этот уникальный индекс; дубликаты из старых прогонов удаляются.
+    cur.execute("""
+        DELETE FROM analysis_log
+        WHERE id NOT IN (
+            SELECT MIN(id) FROM analysis_log GROUP BY
+                sport,
+                COALESCE(
+                    external_event_id,
+                    league_name || '|' || match_date || '|'
+                    || home_team || '|' || away_team
+                ),
+                market_type, market_line, selection
+        )
+    """)
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_analysis_log_candidate
+        ON analysis_log (
+            sport,
+            COALESCE(
+                external_event_id,
+                league_name || '|' || match_date || '|'
+                || home_team || '|' || away_team
+            ),
+            market_type, market_line, selection
+        )
     """)
     cur.execute("""
         CREATE INDEX IF NOT EXISTS idx_match_history_sport_match_date
@@ -412,6 +486,10 @@ def _migrate_schema(cur, from_version):
             cur, "predictions_history", _V8_PREDICTION_COLUMNS
         )
     # v9 keeps the layout unchanged: only the chess collection stopped.
+    if from_version < 11:
+        _add_columns_if_missing(
+            cur, "predictions_history", _V11_PREDICTION_COLUMNS
+        )
 
 
 def init_db():
@@ -1214,9 +1292,9 @@ def save_prediction_signals(signals):
                         home_team, away_team,
                         market_type, market_line, selection, outcome, bookmaker,
                         odds, model_prob, raw_model_prob, market_prob,
-                        model_version, ev
+                        model_version, ev, stake_fraction
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT DO NOTHING
                 """, (
                     signal["sport"],
@@ -1236,6 +1314,7 @@ def save_prediction_signals(signals):
                     _optional_float(signal.get("market_prob")),
                     signal.get("model_version"),
                     float(signal["ev"]),
+                    _optional_float(signal.get("stake_fraction")),
                 ))
                 saved_count += max(0, cur.rowcount)
         conn.commit()
@@ -1495,6 +1574,236 @@ def count_pending_predictions(sport=None):
         return int(row["cnt"]) if row else 0
     except Exception as e:
         logger.error("Ошибка при подсчёте ожидающих прогнозов: %s", e)
+        raise
+    finally:
+        conn.close()
+
+
+def _fixture_results_map(cur, sport):
+    """(league, date, home, away) -> (home_score, away_score) по match_history."""
+    cur.execute("""
+        SELECT league_name, match_date, home_team, away_team,
+               home_score, away_score
+        FROM match_history
+        WHERE sport = ?
+          AND home_score IS NOT NULL
+          AND away_score IS NOT NULL
+        ORDER BY id ASC
+    """, (sport,))
+    results = {}
+    for row in cur.fetchall():
+        results[(
+            row["league_name"],
+            _as_utc_date(row["match_date"]),
+            _canonical_team_key(row["home_team"]),
+            _canonical_team_key(row["away_team"]),
+        )] = (row["home_score"], row["away_score"])
+    return results
+
+
+def save_analysis_candidates(entries):
+    """Сохраняет всех проанализированных кандидатов события в analysis_log.
+
+    В отличие от predictions_history (только принятые ставки) сюда
+    попадает и верхний кандидат с отказом — с его статусом допуска,
+    причинами отказа и неопределённостью. Это делает калибровку и
+    мониторинг деградации честными: выборка не ограничена отобранными
+    ставками. Дедупликация — по событию, рынку, линии и выбору.
+    """
+    best = {}
+    for entry in entries:
+        match_date = _utc_datetime(entry["match_date"])
+        event_id = entry.get("external_event_id")
+        if event_id is not None:
+            fixture_key = ("event", entry["sport"], event_id)
+        else:
+            fixture_key = (
+                "fixture", entry["sport"], entry.get("league_name", "Unknown"),
+                match_date, entry["home_team"], entry["away_team"],
+            )
+        key = (
+            *fixture_key,
+            entry["market_type"],
+            float(entry["market_line"]),
+            entry["selection"],
+        )
+        current = best.get(key)
+        if current is None or (entry.get("ev") or -1e9) > (current.get("ev") or -1e9):
+            best[key] = {**entry, "match_date": match_date}
+
+    if not best:
+        return 0
+    conn = get_connection()
+    if not conn:
+        raise ConnectionError("Не удалось подключиться к базе данных.")
+    try:
+        saved_count = 0
+        with conn.cursor() as cur:
+            for entry in best.values():
+                cur.execute("""
+                    INSERT INTO analysis_log (
+                        sport, league_name, external_event_id, match_date,
+                        home_team, away_team,
+                        market_type, market_line, selection, outcome, bookmaker,
+                        odds, model_prob, raw_model_prob, market_prob,
+                        advice_status, rejection_reasons, confidence_level,
+                        uncertainty_pp, ev, model_version
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO NOTHING
+                """, (
+                    entry["sport"],
+                    entry.get("league_name", "Unknown"),
+                    entry.get("external_event_id"),
+                    entry["match_date"],
+                    entry["home_team"],
+                    entry["away_team"],
+                    entry["market_type"],
+                    float(entry["market_line"]),
+                    entry["selection"],
+                    entry["outcome"],
+                    entry.get("bookmaker"),
+                    _optional_float(entry.get("odds")),
+                    _optional_float(entry.get("model_prob")),
+                    _optional_float(entry.get("raw_model_prob")),
+                    _optional_float(entry.get("market_prob")),
+                    entry.get("advice_status"),
+                    (
+                        json.dumps(entry["rejection_reasons"], ensure_ascii=False)
+                        if entry.get("rejection_reasons") else None
+                    ),
+                    entry.get("confidence_level"),
+                    _optional_float(entry.get("uncertainty_pp")),
+                    _optional_float(entry.get("ev")),
+                    entry.get("model_version"),
+                ))
+                saved_count += max(0, cur.rowcount)
+        conn.commit()
+        return saved_count
+    except Exception as e:
+        conn.rollback()
+        logger.error("Ошибка при сохранении кандидатов анализа: %s", e)
+        raise
+    finally:
+        conn.close()
+
+
+def settle_analysis_log(sport):
+    """Settle pending analysis_log rows against completed results."""
+    conn = get_connection()
+    if not conn:
+        raise ConnectionError("Не удалось подключиться к базе данных.")
+
+    now = datetime.now(timezone.utc)
+    try:
+        with conn.cursor() as cur:
+            results = _fixture_results_map(cur, sport)
+            cur.execute("""
+                SELECT id, league_name, match_date, home_team, away_team,
+                       market_type, market_line, selection
+                FROM analysis_log
+                WHERE sport = ? AND status = 'pending'
+            """, (sport,))
+            updates = []
+            for row in cur.fetchall():
+                prediction_key = (
+                    row["league_name"],
+                    _as_utc_date(row["match_date"]),
+                    _canonical_team_key(row["home_team"]),
+                    _canonical_team_key(row["away_team"]),
+                )
+                scores = results.get(prediction_key)
+                if scores is None:
+                    continue
+                home_score, away_score = scores
+                updates.append((
+                    _prediction_outcome(row, home_score, away_score),
+                    home_score,
+                    away_score,
+                    now,
+                    row["id"],
+                ))
+            if updates:
+                cur.executemany("""
+                    UPDATE analysis_log
+                    SET status = ?,
+                        home_score = ?,
+                        away_score = ?,
+                        settled_at = ?
+                    WHERE id = ? AND status = 'pending'
+                """, updates)
+            settled_count = cur.rowcount if updates else 0
+        conn.commit()
+        return settled_count
+    except Exception as e:
+        conn.rollback()
+        logger.error("Ошибка при расчете результатов анализа: %s", e)
+        raise
+    finally:
+        conn.close()
+
+
+def get_settled_analysis_rows(sport, market_type=None, limit=1000):
+    """Осевшие кандидаты analysis_log (хронологический порядок, старые в начале).
+
+    Строки содержат model_prob/raw_model_prob, market_prob, advice_status,
+    uncertainty_pp, odds и outcome — этого достаточно для мониторинга
+    калибровки и деградации per (sport, market_type).
+    """
+    conn = get_connection()
+    if not conn:
+        raise ConnectionError("Не удалось подключиться к базе данных.")
+    clauses = ["sport = ?", "status IN ('won', 'lost', 'push')"]
+    params = [sport]
+    if market_type is not None:
+        clauses.append("market_type = ?")
+        params.append(market_type)
+    where = "WHERE " + " AND ".join(clauses)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT id, sport, league_name, match_date, market_type,
+                       market_line, selection, model_prob, raw_model_prob,
+                       market_prob, odds, advice_status, rejection_reasons,
+                       confidence_level, uncertainty_pp, ev, model_version,
+                       status, created_at, settled_at
+                FROM analysis_log
+                {where}
+                ORDER BY COALESCE(settled_at, created_at) ASC, id ASC
+                LIMIT ?
+            """, [*params, int(limit)])
+            return [dict(row) for row in cur.fetchall()]
+    except Exception as e:
+        logger.error("Ошибка при загрузке кандидатов анализа: %s", e)
+        raise
+    finally:
+        conn.close()
+
+
+def get_risk_snapshot_rows(days=8):
+    """Строки журнала для снимка риска: pending + осевшие за N дней.
+
+    Возвращает только поля, нужные риск-лимитам: статус, время создания
+    и расчёта, долю ставки, лигу и идентификатор события.
+    """
+    conn = get_connection()
+    if not conn:
+        raise ConnectionError("Не удалось подключиться к базе данных.")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT sport, league_name, external_event_id, match_date,
+                       home_team, away_team, stake_fraction, status,
+                       created_at, settled_at
+                FROM predictions_history
+                WHERE status = 'pending'
+                   OR (settled_at IS NOT NULL
+                       AND settled_at >= datetime('now', ?))
+                ORDER BY COALESCE(settled_at, created_at) ASC, id ASC
+            """, (f'-{int(days)} days',))
+            return [dict(row) for row in cur.fetchall()]
+    except Exception as e:
+        logger.error("Ошибка при загрузке данных для снимка риска: %s", e)
         raise
     finally:
         conn.close()

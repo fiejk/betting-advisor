@@ -22,6 +22,12 @@ import model_evaluator
 TRAIN_FRACTION = 0.6
 VALIDATION_FRACTION = 0.2
 
+# Параметры walk-forward валидации: размер train-окна, test-окна и шаг
+# сдвига по осевшим прогнозам.
+WALK_FORWARD_TRAIN = 300
+WALK_FORWARD_TEST = 100
+WALK_FORWARD_STEP = 100
+
 
 def _valid_probability(value):
     return (
@@ -55,6 +61,177 @@ def chronological_split(rows):
         list(rows[train_end:validation_end]),
         list(rows[validation_end:]),
     )
+
+
+def _ensemble_beats_market(result):
+    """Ансамбль лучше рынка по Brier на test-отрезке (иначе «не улучшение»)."""
+    market = result["strategies"].get("market") or {}
+    ensemble = result["strategies"].get("ensemble") or {}
+    market_brier = market.get("brier")
+    ensemble_brier = ensemble.get("brier")
+    if (
+        market_brier is None
+        or ensemble_brier is None
+        or not market.get("count")
+        or not ensemble.get("count")
+    ):
+        return None
+    return ensemble_brier <= market_brier
+
+
+def per_market_backtest(rows):
+    """Разбивка model/market/ensemble по каждой связке (sport, market_type).
+
+    Качество одного рынка никогда не переносится на другой: сравнение
+    стратегий считается отдельно по каждой связке; связки с меньшим
+    числом наблюдений показывают только count вместо метрик.
+    """
+    groups = {}
+    for row in rows:
+        groups.setdefault(
+            (row.get("sport"), row.get("market_type")), []
+        ).append(row)
+    breakdown = {}
+    for (sport, market_type), group_rows in sorted(
+        groups.items(), key=lambda item: (str(item[0]),)
+    ):
+        train, _validation, test = chronological_split(group_rows)
+        stacker = calibration.train_logistic_stacker(_extract_pairs(train))
+        strategies = {}
+        for name, probability_of in _strategy_probability_functions(stacker):
+            probabilities = [probability_of(row) for row in test]
+            usable = [
+                (row, probability)
+                for row, probability in zip(test, probabilities)
+                if probability is not None
+            ]
+            if len(usable) < 30:
+                strategies[name] = {"count": len(usable)}
+                continue
+            outcomes = [
+                1.0 if row["status"] == "won" else 0.0
+                for row, _ in usable
+            ]
+            roi, value_bets = model_evaluator.flat_stake_roi(
+                [row for row, _ in usable],
+                [probability for _, probability in usable],
+            )
+            strategies[name] = {
+                "count": len(usable),
+                **model_evaluator.evaluate_probability_set(
+                    [probability for _, probability in usable], outcomes
+                ),
+                "roi": roi,
+                "value_bets": value_bets,
+            }
+        breakdown[f"{sport}/{market_type}"] = {
+            "sample_count": len(group_rows),
+            "test_count": len(test),
+            "strategies": strategies,
+        }
+    return breakdown
+
+
+def _strategy_probability_functions(stacker):
+    """Функции вероятностей четырёх стратегий для одной строки."""
+    def model_prob(row):
+        value = row.get("raw_model_prob")
+        if value is None:
+            value = row.get("model_prob")
+        return float(value) if _valid_probability(value) else None
+
+    def market_prob(row):
+        value = row.get("market_prob")
+        return float(value) if _valid_probability(value) else None
+
+    def fallback_prob(row):
+        model = model_prob(row)
+        market = market_prob(row)
+        if model is None or market is None:
+            return None
+        return calibration.fallback_probability(model, market)
+
+    def ensemble_prob(row):
+        model = model_prob(row)
+        market = market_prob(row)
+        if model is None or market is None or stacker is None:
+            return None
+        return calibration.stacking_probability(stacker, model, market)
+
+    return (
+        ("model", model_prob),
+        ("market", market_prob),
+        ("fallback", fallback_prob),
+        ("ensemble", ensemble_prob),
+    )
+
+
+def walk_forward_backtest(
+    rows,
+    train_size=WALK_FORWARD_TRAIN,
+    test_size=WALK_FORWARD_TEST,
+    step=WALK_FORWARD_STEP,
+):
+    """Walk-forward валидация: скользящие хронологические окна.
+
+    Для каждого окна стекер обучается на train-отрезке и применяется к
+    следующему test-отрезку; предсказания всех окон объединяются, и
+    стратегии сравниваются на объединённой out-of-sample выборке.
+    Выборка меньше одного окна даёт пустой результат без метрик.
+    """
+    result = {
+        "windows": 0,
+        "test_rows": 0,
+        "strategies": {},
+        "mean_clv": None,
+    }
+    predictions = {name: [] for name in (
+        "model", "market", "fallback", "ensemble"
+    )}
+    test_rows = []
+    windows = 0
+    index = 0
+    while index + train_size + test_size <= len(rows):
+        train = rows[index:index + train_size]
+        test = rows[index + train_size:index + train_size + test_size]
+        stacker = calibration.train_logistic_stacker(_extract_pairs(train))
+        probability_functions = dict(_strategy_probability_functions(stacker))
+        for row in test:
+            for name, probability_of in probability_functions.items():
+                predictions[name].append(probability_of(row))
+        test_rows.extend(test)
+        windows += 1
+        index += step
+
+    result["windows"] = windows
+    result["test_rows"] = len(test_rows)
+    result["mean_clv"] = model_evaluator.mean_clv(test_rows)
+    for name, probabilities in predictions.items():
+        usable = [
+            (row, probability)
+            for row, probability in zip(test_rows, probabilities)
+            if probability is not None
+        ]
+        if not usable:
+            result["strategies"][name] = {"count": 0}
+            continue
+        outcomes = [
+            1.0 if row["status"] == "won" else 0.0
+            for row, _ in usable
+        ]
+        roi, value_bets = model_evaluator.flat_stake_roi(
+            [row for row, _ in usable],
+            [probability for _, probability in usable],
+        )
+        result["strategies"][name] = {
+            "count": len(usable),
+            **model_evaluator.evaluate_probability_set(
+                [probability for _, probability in usable], outcomes
+            ),
+            "roi": roi,
+            "value_bets": value_bets,
+        }
+    return result
 
 
 def _extract_pairs(rows):
@@ -176,4 +353,6 @@ def run_backtest(rows):
             "roi": roi,
             "value_bets": bet_count,
         }
+    result["ensemble_beats_market"] = _ensemble_beats_market(result)
+    result["per_market"] = per_market_backtest(rows)
     return result

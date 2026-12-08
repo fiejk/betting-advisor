@@ -7,8 +7,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import admission
 import calibration
 import model_evaluator
+import quality_monitor
+import risk
 from database import (
     clear_team_stats_cache,
     get_tennis_results,
@@ -24,7 +27,7 @@ SMOOTHING_MATCHES = 5.0
 MAX_GOALS = 12
 # Version tag stored with every saved prediction: it lets the accuracy
 # page and the calibration trainer tell pre/post v5.6.0 rows apart.
-MODEL_VERSION = "market-aware-ensemble-5.6.0"
+MODEL_VERSION = "market-aware-ensemble-6.0.0"
 # Tennis: a standard K-factor Elo over the stored season history rates
 # the players for the two-way match-winner model (tennis has no draws).
 TENNIS_BASE_ELO = 1500.0
@@ -2420,6 +2423,11 @@ def build_main_advice(
     deposit=None,
     current_time=None,
     reliability_loader=None,
+    market_status=None,
+    market_report=None,
+    risk_snapshot=None,
+    fixture_key=None,
+    league=None,
 ):
     """Готовый объект главного совета для карточки события.
 
@@ -2428,6 +2436,11 @@ def build_main_advice(
     маржи с перевесом в п.п., EV с пояснением, расчёт ставки по Kelly
     стратегии, надёжность калибровки и реальные факторы выбора.
     Функция чистая относительно GUI: все решения приняты здесь.
+
+    market_status — статус качества рынка от quality_monitor
+    («ok»/«warning»/«quarantined»/«insufficient»); None означает, что
+    вызывающий не проверял его: тогда фильтр допуска сам запросит
+    оценку, чтобы VALUE не прошёл мимо карантина.
     """
     if strategy_mode is None:
         strategy_mode = load_user_settings()["strategy_mode"]
@@ -2477,6 +2490,13 @@ def build_main_advice(
         "uncertainty_pp": None,
         "uncertainty": None,
         "factors": [],
+        "confidence": None,
+        "risk_notes": [],
+        "market_quality": None,
+        "market_quality_status": None,
+        "admission_checks": [],
+        "rejection_reasons": [],
+        "edge_confirmed": False,
         "market_type": None,
         "market_line": None,
         "selection": None,
@@ -2568,6 +2588,17 @@ def build_main_advice(
     if odds_valid and advice["ev"] is not None and float(odds) > 1.0:
         full_kelly = advice["ev"] / (float(odds) - 1.0)
     advice["full_kelly_fraction"] = full_kelly
+    # Риск-лимиты только снижают долю Kelly: дневной/недельный лимит,
+    # экспозиция, концентрация на матче и лиге, серия проигрышей.
+    if risk_snapshot is not None and stake_fraction > 0:
+        stake_fraction, risk_notes = risk.apply_risk_limits(
+            stake_fraction,
+            risk_snapshot,
+            fixture_key=fixture_key,
+            league=league,
+            preset_max_fraction=preset["max_fraction"],
+        )
+        advice["risk_notes"] = risk_notes
     advice["stake_fraction"] = stake_fraction
     advice["stake_percent"] = stake_fraction * 100.0
     if (
@@ -2594,63 +2625,33 @@ def build_main_advice(
 
     advice["factors"] = _advice_factors(advice, market, sport or "football")
 
-    sufficient_samples = (
-        advice["sample_count"] is not None
-        and advice["sample_count"] >= calibration.MIN_TRAINING_SAMPLE
+    # Строгий фильтр допуска: решение принимает admission.evaluate_advice
+    # по фактически рассчитанным значениям. Статус VALUE ставится только
+    # когда пройдены ВСЕ проверки; блокировки честно объясняются.
+    if market_status is None:
+        market_report = quality_monitor.assess_market(
+            sport or "football", advice["market_type"]
+        )
+        market_status = market_report["status"]
+    advice["market_quality"] = market_report or quality_monitor.assess_market(
+        sport or "football", advice["market_type"]
     )
-    ev_qualifies = (
-        advice["ev"] is not None
-        and advice["ev"] > 0
-        and (
-            advice["ev"] >= preset["min_ev"]
-            if preset["inclusive"]
-            else advice["ev"] > preset["min_ev"]
+    advice["market_quality_status"] = market_status
+    decision = admission.evaluate_admission(advice, preset, market_status)
+    advice["status"] = decision["status"]
+    advice["confidence"] = decision["confidence"]
+    advice["admission_checks"] = decision["passed"]
+    advice["rejection_reasons"] = decision["blockers"]
+    advice["edge_confirmed"] = decision["edge_confirmed"]
+    if decision["blockers"]:
+        advice["reason"] = "Ставка не допущена: " + "; ".join(
+            decision["blockers"]
         )
-    )
-
-    if advice["model_prob"] is None:
-        advice["status"] = ADVICE_STATUS_NO_BET
-        advice["reason"] = (
-            "Недостаточно данных для оценки вероятности выбранного исхода."
-        )
-    elif (
-        not is_model_line
-        and not odds_stale
-        and ev_qualifies
-        and sufficient_samples
-    ):
-        advice["status"] = ADVICE_STATUS_VALUE
-        advice["reason"] = (
-            "Актуальная линия БК, положительный EV выше порога стратегии "
-            f"и достаточно наблюдений по рынку ({advice['sample_count']})."
-        )
-    elif ev_qualifies or advice["ev"] is None:
-        advice["status"] = ADVICE_STATUS_WAITING
-        if is_model_line:
-            advice["reason"] = (
-                "Линия букмекера недоступна — показана линия модели; "
-                "ставка не подтверждена рынком."
-            )
-        elif odds_stale:
-            advice["reason"] = (
-                "Линия БК устарела или не обновлялась более "
-                f"{ODDS_STALENESS_HOURS:g} ч — ожидается свежая котировка."
-            )
-        elif not sufficient_samples:
-            advice["reason"] = (
-                "Недостаточно завершённых наблюдений по рынку "
-                f"({advice['sample_count']} из "
-                f"{calibration.MIN_TRAINING_SAMPLE}) — преимущество модели "
-                "пока статистически не подтверждено."
-            )
-        else:
-            advice["reason"] = "Ожидание подтверждения данных."
     else:
-        advice["status"] = ADVICE_STATUS_NO_BET
         advice["reason"] = (
-            "Подходящих исходов с перевесом нет: EV "
-            f"{advice['ev'] * 100:+.1f}% не превышает порог стратегии "
-            f"{preset['min_ev'] * 100:+.1f}%."
+            "Все проверки допуска пройдены: актуальная линия, EV выше "
+            "порога стратегии, подтверждённый перевес и достаточная "
+            f"выборка ({advice['sample_count']})."
         )
     return advice
 

@@ -100,8 +100,10 @@ _MAX_ATTEMPTS = 4
 _INITIAL_BACKOFF_SECONDS = 0.5
 # A season sweep issues one request per day per league; spacing request
 # starts out across all worker threads keeps the total rate polite and
-# makes HTTP 429 responses from ESPN much less likely.
-_MIN_REQUEST_INTERVAL_SECONDS = 0.1
+# makes HTTP 429 responses from ESPN much less likely. 0.06s keeps a
+# full ~260-request line refresh near ~16-18s (verified live without
+# HTTP 429); 429s themselves are retried with backoff.
+_MIN_REQUEST_INTERVAL_SECONDS = 0.06
 _RETRY_AFTER_CAP_SECONDS = 120.0
 _request_spacing_lock = Lock()
 _last_request_started_at = 0.0

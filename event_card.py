@@ -522,6 +522,20 @@ class EventCardView:
             fill="x", padx=SPACING["card"], pady=(0, 2)
         )
         self.advice_reliability = self.advice_reliability_section.label
+        self.advice_confident_section = _CollapsibleSection(
+            self.advice_frame, "Почему модель уверена", app
+        )
+        self.advice_confident_section.pack(
+            fill="x", padx=SPACING["card"], pady=(0, 2)
+        )
+        self.advice_confident = self.advice_confident_section.label
+        self.advice_doubts_section = _CollapsibleSection(
+            self.advice_frame, "Почему модель может ошибиться", app
+        )
+        self.advice_doubts_section.pack(
+            fill="x", padx=SPACING["card"], pady=(0, 2)
+        )
+        self.advice_doubts = self.advice_doubts_section.label
         self.advice_stake_section = _CollapsibleSection(
             self.advice_frame, "Расчёт ставки", app
         )
@@ -1173,6 +1187,8 @@ class EventCardView:
         for section in (
             self.advice_factors_section,
             self.advice_reliability_section,
+            self.advice_confident_section,
+            self.advice_doubts_section,
             self.advice_stake_section,
         ):
             section.label.configure(wraplength=max(240, wraplength - 40))
@@ -1237,6 +1253,13 @@ class EventCardView:
                 away_team=card.get("away_team") or "",
                 strategy_mode=self.app.settings["strategy_mode"],
                 deposit=deposit,
+                risk_snapshot=card.get("risk_snapshot"),
+                fixture_key=(
+                    card.get("sport"),
+                    str(self.event_key[1])
+                    if getattr(self, "event_key", None) else None,
+                ),
+                league=card.get("league_name"),
             )
         except Exception:
             # Совет не должен ломать карточку: при любом сбое слоя
@@ -1358,6 +1381,12 @@ class EventCardView:
         self.advice_reliability_section.label.configure(
             text=self._format_reliability(advice)
         )
+        self.advice_confident_section.label.configure(
+            text=self._format_confidence_reasons(advice)
+        )
+        self.advice_doubts_section.label.configure(
+            text=self._format_model_doubts(advice)
+        )
         self.advice_stake_section.label.configure(
             text=self._format_stake_details(advice)
         )
@@ -1392,6 +1421,61 @@ class EventCardView:
             lines.append(
                 "Неопределённость вероятности: недостаточно данных"
             )
+        confidence = advice.get("confidence")
+        lines.append(
+            f"Уровень подтверждённости: {confidence}"
+            if confidence
+            else "Уровень подтверждённости: не определён"
+        )
+        lines.append(
+            "Уровень подтверждённости — это качество данных и калибровки, "
+            "а не гарантия прохода ставки."
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_confidence_reasons(advice):
+        """Блок «Почему модель уверена»: только пройденные проверки."""
+        lines = [f"•  {check}" for check in advice.get("admission_checks") or []]
+        if advice.get("edge_confirmed"):
+            lines.append(
+                "•  Перевес больше неопределённости оценки (переживает "
+                "статистический шум)."
+            )
+        if not lines:
+            lines.append(
+                "•  Ни одна проверка допуска пока не пройдена полностью."
+            )
+        return "\n".join(lines)
+
+    def _format_model_doubts(self, advice):
+        """Блок «Почему модель может ошибиться»: реальные ограничения."""
+        lines = []
+        for reason in advice.get("rejection_reasons") or []:
+            lines.append(f"•  {reason}")
+        uncertainty = advice.get("uncertainty_pp")
+        if uncertainty is not None:
+            lines.append(
+                f"•  Оценка вероятности имеет интервал ±{uncertainty:.1f} п.п. "
+                "— реальный перевес может быть меньше."
+            )
+        else:
+            lines.append(
+                "•  Неопределённость оценки не рассчитана (мало данных)."
+            )
+        for note in advice.get("risk_notes") or []:
+            lines.append(f"•  {note}")
+        market_quality = advice.get("market_quality") or {}
+        quality_status = advice.get("market_quality_status")
+        if quality_status and quality_status != "ok":
+            lines.append(
+                "•  Качество рынка: "
+                + (market_quality.get("reason") or quality_status)
+            )
+        if advice.get("odds_stale"):
+            lines.append("•  Коэффициент букмекера устарел.")
+        if not lines:
+            lines.append("•  Явных ограничений не обнаружено.")
         return "\n".join(lines)
 
     def _format_stake_details(self, advice):
@@ -1547,6 +1631,8 @@ class EventCardView:
         for section in (
             self.advice_factors_section,
             self.advice_reliability_section,
+            self.advice_confident_section,
+            self.advice_doubts_section,
             self.advice_stake_section,
         ):
             section.apply_theme(colors)

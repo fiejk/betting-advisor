@@ -43,6 +43,14 @@ CONVERGENCE_TOLERANCE = 1e-8
 # внутри QUALITY_MARGIN_RANGE при переходе от порога к полному окну.
 QUALITY_MARGIN = 0.002
 
+# Out-of-fold оценка качества stacking: чтобы сравнение stacking против
+# fallback не было in-sample (обучение и оценка на одной выборке всегда
+# склонны завышать пользу более гибкой модели), окно делится по времени:
+# мета-модель обучается на старшем OOF_TRAIN_FRACTION окна, а Brier
+# сравнивается только на самом свежем остатке, который стекер не видел.
+OOF_TRAIN_FRACTION = 0.7
+OOF_MIN_EVAL_SAMPLE = 30
+
 _CLIP_EPSILON = 1e-6
 
 
@@ -152,6 +160,36 @@ def _mean_brier(probabilities, outcomes):
     ) / len(probabilities)
 
 
+def _oof_quality(samples):
+    """Brier stacking против fallback на временно отложенном отрезке.
+
+    Окно (хронологический порядок) делится: стекер обучается только на
+    старшей части, а сравнение Brier идёт на самом свежем остатке,
+    который стекер не видел. Возвращает (brier_stacking, brier_fallback)
+    или None, когда отложенного отрезка слишком мало для честного
+    сравнения — тогда качество считается недоказанным (вес stacking 0).
+    """
+    train_end = int(len(samples) * OOF_TRAIN_FRACTION)
+    eval_start = max(train_end, len(samples) - OOF_MIN_EVAL_SAMPLE)
+    if eval_start <= train_end:
+        return None
+    train = samples[:eval_start]
+    holdout = samples[eval_start:]
+    weights = train_logistic_stacker(train)
+    if weights is None:
+        return None
+    outcomes = [float(y) for _, _, y in holdout]
+    brier_stacking = _mean_brier(
+        [stacking_probability(weights, m, k) for m, k, _ in holdout],
+        outcomes,
+    )
+    brier_fallback = _mean_brier(
+        [fallback_probability(m, k) for m, k, _ in holdout],
+        outcomes,
+    )
+    return brier_stacking, brier_fallback
+
+
 def ensemble_probability(model_prob, market_prob, samples=None):
     """Итоговая вероятность ансамбля и её источник.
 
@@ -184,15 +222,14 @@ def ensemble_probability(model_prob, market_prob, samples=None):
     if weights is None:
         return fallback, "fallback"
 
-    stacking_probs = [
-        stacking_probability(weights, m, k)
-        for m, k, _ in window
-    ]
-    fallback_probs = [fallback_probability(m, k) for m, k, _ in window]
-    outcomes = [float(y) for _, _, y in window]
-
-    brier_stacking = _mean_brier(stacking_probs, outcomes)
-    brier_fallback = _mean_brier(fallback_probs, outcomes)
+    # Качество сравнивается out-of-fold: стекер оценивается только на
+    # свежем отрезке, который не участвовал в обучении. In-sample
+    # сравнение (обучение и оценка на одном окне) систематически
+    # завышало пользу более гибкого stacking — заменено честным.
+    oof = _oof_quality(window)
+    if oof is None:
+        return fallback, "fallback"
+    brier_stacking, brier_fallback = oof
 
     # Зрелость: 0 на пороге MIN_TRAINING_SAMPLE, 1 при полном окне.
     n = len(samples)

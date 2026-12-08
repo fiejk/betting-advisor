@@ -7,6 +7,8 @@ from threading import Lock, local
 
 import requests
 
+import source_health
+import tennis_provider
 from database import prune_stale_data, save_current_matches, save_current_odds
 from espn_client import (
     DEFAULT_HEADERS,
@@ -29,12 +31,24 @@ logger = logging.getLogger(__name__)
 # without stretching one refresh to ~250 throttled ESPN requests.
 DEFAULT_DAYS_AHEAD = 14
 TENNIS_DAYS_AHEAD = 30
+# ESPN does not return tennis events with participants (the schedule
+# comes from Tennis Explorer), so ESPN tennis is only probed for
+# today/tomorrow instead of a 30-day per-day sweep that burned ~60
+# empty requests every refresh.
+TENNIS_ESPN_PROBE_DAYS = 1
 
 
 def _league_days_ahead(league_code, days_ahead):
     if ESPN_LEAGUES[league_code]["sport"] == "tennis":
         return max(days_ahead, TENNIS_DAYS_AHEAD)
     return days_ahead
+
+
+def _espn_request_span(league_code, days_ahead):
+    """Число посуточных ESPN-запросов для лиги в одном обновлении."""
+    if ESPN_LEAGUES[league_code]["sport"] == "tennis":
+        return min(days_ahead, TENNIS_ESPN_PROBE_DAYS) + 1
+    return days_ahead + 1
 
 
 def estimate_upcoming_odds_requests(
@@ -44,10 +58,11 @@ def estimate_upcoming_odds_requests(
 
     Each league is fetched as one inclusive date range, which the shared
     client requests one day at a time: one request per day per league.
+    Tennis leagues only probe today/tomorrow (see TENNIS_ESPN_PROBE_DAYS).
     """
     leagues = resolve_leagues(None, enabled_leagues)
     return sum(
-        _league_days_ahead(league_code, days_ahead) + 1
+        _espn_request_span(league_code, days_ahead)
         for league_code in leagues
     )
 
@@ -106,13 +121,24 @@ def _sofa_event_start(event):
     return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
+# Запомненный статус блокировки Sofascore (HTTP 403) на текущую сессию
+# процесса: после полной блокировки источник не долбится повторно.
+_sofa_blocked_session = False
+
+
 def fetch_sofa_tennis_events(days_ahead=SOFA_TENNIS_DAYS_AHEAD,
                              refreshed_at=None, session=None):
     """Raw Sofascore tennis events for the next days; [] on any failure."""
+    global _sofa_blocked_session
+    if _sofa_blocked_session:
+        # Sofascore уже вернул блокировку (403) в этой сессии процесса —
+        # не долбим его повторно пустыми запросами.
+        return []
     if refreshed_at is None:
         refreshed_at = datetime.now(timezone.utc)
     events = []
     days_fetched = 0
+    consecutive_failures = 0
     owns_session = session is None
     session = session or requests.Session()
     try:
@@ -137,7 +163,14 @@ def fetch_sofa_tennis_events(days_ahead=SOFA_TENNIS_DAYS_AHEAD,
                         day, exc,
                     )
             if payload is None:
+                consecutive_failures += 1
+                if consecutive_failures >= 2:
+                    # Два дня подряд без ответа ни от одного хоста —
+                    # типичная картина 403-блокировки: оставшиеся дни
+                    # вернут то же самое, прекращаем попытки.
+                    break
                 continue
+            consecutive_failures = 0
             days_fetched += 1
             day_events = (
                 payload.get("events") if isinstance(payload, dict) else None
@@ -159,7 +192,17 @@ def fetch_sofa_tennis_events(days_ahead=SOFA_TENNIS_DAYS_AHEAD,
             "on every host; the supplemental tennis feed contributed no "
             "matches this run.", max(1, days_ahead),
         )
+        # Запоминаем блокировку на текущую сессию процесса.
+        _sofa_blocked_session = True
+    else:
+        _sofa_blocked_session = False
     return events
+
+
+def reset_sofa_session_state():
+    """Сбросить запомненный статус блокировки Sofascore (для тестов)."""
+    global _sofa_blocked_session
+    _sofa_blocked_session = False
 
 
 def _build_sofa_tennis_rows(events, refreshed_at):
@@ -221,6 +264,59 @@ def merge_sofa_tennis_rows(schedule_rows, sofa_rows):
         seen.add(key)
         merged.append(row)
     return merged
+
+
+def _build_tennis_provider_schedule_rows(matches, refreshed_at):
+    """Строки расписания формата ESPN из матчей Tennis Explorer."""
+    rows = []
+    for match in matches or []:
+        rows.append((
+            str(match["external_event_id"]),
+            "tennis",
+            match["league"],
+            match["match_date"],
+            match["home_team"],
+            match["away_team"],
+            None,
+            None,
+            refreshed_at,
+        ))
+    return rows
+
+
+def _build_tennis_provider_odds_rows(matches, refreshed_at):
+    """Котировки Tennis Explorer (aggregator-линия) в формате current_odds.
+
+    Это реальные отображаемые коэффициенты страницы, но без указания
+    конторы — поэтому честная подпись источника, а не выдуманный
+    букмекер. Линия moneyline: selection home/away, линия 0.0.
+    """
+    rows = []
+    for match in matches or []:
+        home_price = match.get("odds_home")
+        away_price = match.get("odds_away")
+        for selection, price in (
+            ("home", home_price),
+            ("away", away_price),
+        ):
+            if price is None or price <= 1.0:
+                continue
+            rows.append((
+                str(match["external_event_id"]),
+                "tennis",
+                match["match_date"],
+                match["home_team"],
+                match["away_team"],
+                tennis_provider.SOURCE_NAME,
+                tennis_provider.SOURCE_TITLE,
+                "moneyline",
+                0.0,
+                selection,
+                float(price),
+                refreshed_at,
+                match["league"],
+            ))
+    return rows
 
 
 def _american_to_decimal(value):
@@ -589,19 +685,36 @@ def _fetch_events(league, event_date, session=None, end_date=None,
     )
 
 
-def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None, enabled_leagues=None):
-    """Fetch upcoming odds from the allowlisted leagues and save decimal prices."""
+def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None,
+                                 enabled_leagues=None,
+                                 progress_callback=None):
+    """Fetch upcoming odds from the allowlisted leagues and save decimal prices.
+
+    ``progress_callback`` — необязательный колбэк для живого статуса в GUI:
+    вызывается из рабочего потока с коротким текстом о завершении каждой
+    лиги и о переходе между теннисными источниками.
+    """
     if not 1 <= days_ahead <= 31:
         raise ValueError("Период обновления должен быть от 1 до 31 дня.")
+
+    def report(text):
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(text)
+        except Exception:
+            # Прогресс — вспомогательный сигнал: сбой GUI-колбэка не
+            # должен прерывать сбор линии.
+            logger.debug("Progress callback failed", exc_info=True)
 
     leagues = resolve_leagues(league, enabled_leagues)
 
     refreshed_at = datetime.now(timezone.utc)
     today = refreshed_at.date()
     requests_to_make = [
-        (league_code, today, today + timedelta(days=_league_days_ahead(
+        (league_code, today, today + timedelta(days=_espn_request_span(
             league_code, days_ahead
-        )))
+        ) - 1))
         for league_code in leagues
     ]
     events_by_league = {league_code: [] for league_code in leagues}
@@ -625,13 +738,34 @@ def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None, ena
         return league_code, events, len(failed_days)
 
     incomplete_leagues = {}
+    league_total = len(requests_to_make)
+    league_labels = {
+        league_code: ESPN_LEAGUES[league_code]["league_name"]
+        for league_code in leagues
+    }
+    # Tennis Explorer (основной источник тенниса) грузится параллельно
+    # с ESPN-сбором: его ~30 последовательных запросов иначе добавляли
+    # бы десятки секунд поверх ESPN-фазы.
+    te_future = None
+    te_executor = None
+    if any(
+        league_code in {"tennis/atp", "tennis/wta"} for league_code in leagues
+    ):
+        tennis_days = _league_days_ahead("tennis/atp", days_ahead)
+        report("Теннис: Tennis Explorer…")
+        te_executor = ThreadPoolExecutor(max_workers=1)
+        te_future = te_executor.submit(
+            tennis_provider.fetch_tennis_explorer_matches,
+            today,
+            days_ahead=tennis_days,
+        )
     try:
         with ThreadPoolExecutor(max_workers=8) as executor:
             futures = {
                 executor.submit(fetch_event, task): task[0]
                 for task in requests_to_make
             }
-            for future in as_completed(futures):
+            for done, future in enumerate(as_completed(futures), start=1):
                 league_code = futures[future]
                 try:
                     _, events, failed_days = future.result()
@@ -645,12 +779,19 @@ def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None, ena
                 if failed_days:
                     incomplete_leagues[league_code] = failed_days
                 events_by_league[league_code].extend(events)
+                report(
+                    f"Линия: {league_labels[league_code]} "
+                    f"({done}/{league_total})"
+                )
     finally:
         for session in opened_sessions:
             session.close()
+        if te_executor is not None:
+            te_executor.shutdown(wait=False)
 
     schedule_rows = []
     odds_rows = []
+    sofa_rows = []
     for league_code in leagues:
         schedule_rows.extend(_build_schedule_rows(
             events_by_league[league_code], refreshed_at, league_code
@@ -662,19 +803,126 @@ def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None, ena
     if any(
         league_code in {"tennis/atp", "tennis/wta"} for league_code in leagues
     ):
-        # Supplement the (often empty, e.g. December) ESPN tennis schedule
-        # with Challengers and WTA 125 from the open Sofascore feed.
+        # Fallback-цепочка тенниса: ESPN (основной) → Sofascore (403
+        # с конца 2026 года, остаётся для совместимости) → Tennis
+        # Explorer (альтернативный). Все источники пробуются, строки
+        # дедуплицируются: первая пара «игроки+день» выигрывает.
+        espn_tennis_rows = [
+            row for row in schedule_rows if row[1] == "tennis"
+        ]
+        if any(
+            league_code in {"tennis/atp", "tennis/wta"}
+            and league_code not in incomplete_leagues
+            for league_code in leagues
+        ):
+            source_health.record(
+                source_health.ESPN_TENNIS,
+                ok=True,
+                http_status=200,
+                events_fetched=len(espn_tennis_rows),
+                note=(
+                    "матчей пока нет (межсезонье/турнир не начался)"
+                    if not espn_tennis_rows else None
+                ),
+            )
+        else:
+            source_health.record(
+                source_health.ESPN_TENNIS,
+                ok=False,
+                note="дни расписания ESPN не получены",
+            )
+
+        # Tennis Explorer был запущен параллельно с ESPN-сбором —
+        # забираем готовый результат (fetch возвращает [] при сбоях).
+        if te_future is not None:
+            te_matches = te_future.result()
+        else:
+            te_matches = tennis_provider.fetch_tennis_explorer_matches(
+                today, days_ahead=tennis_days
+            )
+        te_schedule_rows = _build_tennis_provider_schedule_rows(
+            te_matches, refreshed_at
+        )
+        if te_matches:
+            source_health.record(
+                source_health.TENNIS_EXPLORER,
+                ok=True,
+                http_status=200,
+                events_fetched=len(te_matches),
+                matches_saved=len(te_schedule_rows),
+            )
+        else:
+            source_health.record(
+                source_health.TENNIS_EXPLORER,
+                ok=False,
+                note="расписание не получено",
+            )
+
+        # Sofascore остаётся в цепочке (совместимость): при 403 он
+        # тихо вернёт пустой список и не сломает сбор.
+        report("Теннис: Sofascore…")
         try:
             sofa_rows = _build_sofa_tennis_rows(
                 fetch_sofa_tennis_events(refreshed_at=refreshed_at),
                 refreshed_at,
             )
-            schedule_rows.extend(merge_sofa_tennis_rows(
-                schedule_rows, sofa_rows
-            ))
+            if sofa_rows:
+                source_health.record(
+                    source_health.SOFASCORE,
+                    ok=True,
+                    events_fetched=len(sofa_rows),
+                )
+            else:
+                source_health.record(
+                    source_health.SOFASCORE,
+                    ok=False,
+                    note="расписание пустое или доступ заблокирован",
+                )
         except Exception:
             # The supplemental feed must never break the ESPN run.
             logger.exception("Sofascore tennis schedule supplement failed")
+            source_health.record(
+                source_health.SOFASCORE,
+                ok=False,
+                note="ошибка запроса к Sofascore",
+            )
+        if sofa_rows:
+            schedule_rows = schedule_rows + merge_sofa_tennis_rows(
+                schedule_rows, sofa_rows
+            )
+
+        # merge_sofa_tennis_rows возвращает только не покрытые строки —
+        # их нужно ДОБАВИТЬ к расписанию, а не заменить им его.
+        schedule_rows = schedule_rows + merge_sofa_tennis_rows(
+            schedule_rows, te_schedule_rows
+        )
+        # Коэффициенты Tennis Explorer сохраняются только для матчей,
+        # которые реально попали в расписание (не задублированы ESPN).
+        kept_ids = {row[0] for row in schedule_rows if row[1] == "tennis"}
+        kept_matches = [
+            match for match in te_matches
+            if match["external_event_id"] in kept_ids
+        ]
+        odds_rows.extend(_build_tennis_provider_odds_rows(
+            kept_matches, refreshed_at
+        ))
+
+    # Диагностика UFC: расписание есть, линии ещё нет — это не
+    # ошибка источника, а ожидание публикации коэффициентов.
+    # Работает независимо от того, запрашивался ли теннис.
+    ufc_matches = sum(1 for row in schedule_rows if row[1] == "ufc")
+    ufc_odds = sum(1 for row in odds_rows if row[1] == "ufc")
+    if ufc_matches:
+        source_health.record(
+            source_health.UFC_ODDS,
+            ok=True,
+            events_fetched=ufc_matches,
+            lines_fetched=ufc_odds,
+            note=(
+                "ожидается публикация коэффициентов"
+                if not ufc_odds else None
+            ),
+        )
 
     save_current_matches(schedule_rows)
     total_saved = save_current_odds(odds_rows)

@@ -25,12 +25,15 @@ from database import (
     get_model_accuracy_report,
     get_prediction_summary,
     get_predictions_journal,
+    get_risk_snapshot_rows,
     get_settled_prediction_rows,
     get_team_recent_and_h2h,
     get_upcoming_matches,
     get_upcoming_odds,
     init_db,
     save_prediction_signals,
+    save_analysis_candidates,
+    settle_analysis_log,
     settle_predictions,
     update_closing_odds,
 )
@@ -38,6 +41,7 @@ import backtesting
 import backtest_metrics
 import calibration
 import model_evaluator
+import risk
 from event_card import EventCardView
 from filters import (
     FIXED_TREE_COLUMN_WIDTHS,
@@ -60,7 +64,9 @@ import source_health
 from predictor import (
     MODEL_LINE_BOOKMAKER,
     MODEL_LINE_VERDICT,
+    MODEL_VERSION,
     analyze_match,
+    build_main_advice,
     display_team_name,
     clear_prediction_stats_cache,
     generate_markets,
@@ -155,6 +161,8 @@ NAVIGATION_SECTIONS = (
         (
             ("ATP", "ATP"),
             ("WTA", "WTA"),
+            ("Challenger", "Challenger"),
+            ("ITF", "ITF"),
         ),
     ),
 )
@@ -1292,6 +1300,9 @@ class BettingAdvisorApp(ctk.CTk):
         )
         self.source_health_label.grid(
             row=4, column=0, sticky="ew", padx=4, pady=(2, 0)
+        )
+        self.source_health_label.bind(
+            "<Button-1>", self._show_source_health_details
         )
         self.empty_state_label = ctk.CTkLabel(
             self.tree_frame,
@@ -3798,23 +3809,79 @@ class BettingAdvisorApp(ctk.CTk):
         label = self.__dict__.get("source_health_label")
         if label is None:
             return
-        events = source_health.snapshot()
-        names = (
-            ("ESPN", source_health.ESPN),
-            ("БД", source_health.DATABASE),
-        )
         parts = []
-        for name, source in names:
-            event = events.get(source)
+        for name, source in source_health.SOURCE_TITLES:
+            event = source_health.snapshot().get(source)
             if event is None:
                 parts.append(f"{name}: —")
                 continue
             state = "ок" if event["ok"] else "ошибка"
-            parts.append(
-                f"{name}: {state} "
-                f"{format_local_datetime(event['at'])}"
-            )
+            text = f"{name}: {state}"
+            status = event.get("http_status")
+            if status is not None and status != 200:
+                text += f" (HTTP {status})"
+            note = event.get("note")
+            if note:
+                text += f" — {note}"
+            parts.append(text)
         label.configure(text="Источники:  " + "  ·  ".join(parts))
+
+    def _show_source_health_details(self, _event=None):
+        """Окно диагностики источников по клику на строку статуса."""
+        events = source_health.snapshot()
+        window = tk.Toplevel(self)
+        window.title("Состояние источников данных")
+        window.geometry("+%d+%d" % (
+            self.winfo_rootx() + 80, self.winfo_rooty() + 80,
+        ))
+        tree = ttk.Treeview(
+            window,
+            columns=(
+                "source", "status", "http", "success", "attempt",
+                "events", "matches", "lines", "note",
+            ),
+            show="headings",
+            style="Sports.Treeview",
+        )
+        for column, heading, width in (
+            ("source", "Источник", 140),
+            ("status", "Статус", 80),
+            ("http", "HTTP", 55),
+            ("success", "Посл. успех", 130),
+            ("attempt", "Посл. попытка", 130),
+            ("events", "Событий", 70),
+            ("matches", "Матчей", 70),
+            ("lines", "Линий", 70),
+            ("note", "Примечание", 280),
+        ):
+            tree.heading(column, text=heading)
+            tree.column(column, width=width, anchor="w")
+        tree.pack(fill="both", expand=True, padx=8, pady=8)
+        for name, source in source_health.SOURCE_TITLES:
+            event = events.get(source)
+            if event is None:
+                tree.insert("", "end", values=(name, "—", *[""] * 7))
+                continue
+            tree.insert("", "end", values=(
+                name,
+                "Доступен" if event["ok"] else "Ошибка",
+                event.get("http_status") if event.get("http_status")
+                is not None else "—",
+                (
+                    format_local_datetime(event["last_success"])
+                    if event.get("last_success") else "—"
+                ),
+                (
+                    format_local_datetime(event["last_attempt"])
+                    if event.get("last_attempt") else "—"
+                ),
+                event.get("events_fetched") or 0,
+                event.get("matches_saved") or 0,
+                event.get("lines_fetched") or 0,
+                event.get("note") or "",
+            ))
+        window.transient(self)
+        window.grab_set()
 
     def _empty_state_hint(self, rows):
         """Explain an empty table instead of showing a bare screen."""
@@ -3828,7 +3895,7 @@ class BettingAdvisorApp(ctk.CTk):
                 "Попробуйте обновиться позже."
             )
         if selected_sport == "tennis" and not any(
-            match.get("sport") == "tennis" for match in matches
+            getattr(row, "sport", None) == "tennis" for row in rows
         ):
             return (
                 "🎾 Теннис: в туре ATP/WTA межсезонье или нет активных сеток — "
@@ -3988,11 +4055,14 @@ class BettingAdvisorApp(ctk.CTk):
                 warnings.append(f"Загрузка линии ({SPORT_NAMES[sport]}): {exc}")
         return grouped_quotes, warnings
 
-    def _build_match_views(self, matches, grouped_quotes, strategy_mode):
+    def _build_match_views(
+        self, matches, grouped_quotes, strategy_mode, risk_snapshot=None,
+    ):
         """Analyze matches and build table rows, event cards and signals."""
         display_rows = []
         event_cards = {}
         prediction_signals = []
+        analysis_candidates = []
 
         for match in matches:
             if self._load_cancelled():
@@ -4043,7 +4113,49 @@ class BettingAdvisorApp(ctk.CTk):
                     })
 
             event_key = (sport, match["external_event_id"])
+            if match_quotes:
+                # Аудиторская запись события: верхний кандидат проходит
+                # строгий фильтр допуска, и его статус с причинами отказа
+                # сохраняется в analysis_log даже без VALUE — так
+                # калибровка мониторится по всем прогнозам, а не только
+                # по отобранным ставкам.
+                advice = build_main_advice(
+                    results,
+                    sport=sport,
+                    home_team=match["home_team"],
+                    away_team=match["away_team"],
+                    strategy_mode=strategy_mode,
+                )
+                if (
+                    advice.get("odds") is not None
+                    and not advice.get("is_model_line")
+                    and advice.get("market_type") is not None
+                ):
+                    analysis_candidates.append({
+                        "sport": sport,
+                        "league_name": match["league_name"],
+                        "external_event_id": match["external_event_id"],
+                        "match_date": match["match_date"],
+                        "home_team": match["home_team"],
+                        "away_team": match["away_team"],
+                        "market_type": advice["market_type"],
+                        "market_line": advice["market_line"],
+                        "selection": advice["selection"],
+                        "outcome": advice["outcome"],
+                        "bookmaker": advice["bookmaker"],
+                        "odds": advice["odds"],
+                        "model_prob": advice["model_prob"],
+                        "raw_model_prob": advice["raw_model_prob"],
+                        "market_prob": advice["market_prob"],
+                        "advice_status": advice["status"],
+                        "rejection_reasons": advice["rejection_reasons"],
+                        "confidence_level": advice["confidence"],
+                        "uncertainty_pp": advice["uncertainty_pp"],
+                        "ev": advice["ev"],
+                        "model_version": MODEL_VERSION,
+                    })
             event_cards[event_key] = {
+                "risk_snapshot": risk_snapshot,
                 "sport": sport,
                 "home_team": match["home_team"],
                 "away_team": match["away_team"],
@@ -4090,10 +4202,27 @@ class BettingAdvisorApp(ctk.CTk):
                         "market_prob": result.get("market_prob"),
                         "model_version": result.get("model_version"),
                         "ev": result["ev"],
+                        "stake_fraction": result.get("recommended_fraction"),
                         "verdict": verdict,
                     })
 
-        return display_rows, event_cards, prediction_signals
+        return display_rows, event_cards, prediction_signals, analysis_candidates
+
+    def _load_risk_snapshot(self):
+        """Снимок риска для лимитов ставок; сбой БД -> None (без лимитов)."""
+        try:
+            rows = get_risk_snapshot_rows()
+        except Exception:
+            logger.exception("Non-fatal: risk snapshot load failed")
+            return None
+        try:
+            return risk.build_snapshot(
+                rows, datetime.now(timezone.utc),
+                float(self.settings.get("deposit") or 0.0),
+            )
+        except Exception:
+            logger.exception("Non-fatal: risk snapshot build failed")
+            return None
 
     def _save_prediction_signals(self, prediction_signals, warnings):
         try:
@@ -4158,7 +4287,8 @@ class BettingAdvisorApp(ctk.CTk):
             # surfaced as a warning; the rest of the load keeps going.
             try:
                 odds_saved = fetch_and_save_upcoming_odds(
-                    enabled_leagues=enabled_leagues
+                    enabled_leagues=enabled_leagues,
+                    progress_callback=lambda text: announce(1, text),
                 )
             except Exception as exc:
                 odds_saved = None
@@ -4184,10 +4314,13 @@ class BettingAdvisorApp(ctk.CTk):
             source_health.record(source_health.DATABASE, True)
             if self._load_cancelled():
                 return
-            display_rows, event_cards, prediction_signals = (
-                self._build_match_views(
-                    matches, grouped_quotes, strategy_mode
-                )
+            risk_snapshot = self._load_risk_snapshot()
+            (
+                display_rows, event_cards, prediction_signals,
+                analysis_candidates,
+            ) = self._build_match_views(
+                matches, grouped_quotes, strategy_mode,
+                risk_snapshot=risk_snapshot,
             )
             if self._load_cancelled():
                 return
@@ -4271,10 +4404,13 @@ class BettingAdvisorApp(ctk.CTk):
             source_health.record(source_health.DATABASE, True)
             if self._load_cancelled():
                 return
-            display_rows, event_cards, prediction_signals = (
-                self._build_match_views(
-                    matches, grouped_quotes, strategy_mode
-                )
+            risk_snapshot = self._load_risk_snapshot()
+            (
+                display_rows, event_cards, prediction_signals,
+                analysis_candidates,
+            ) = self._build_match_views(
+                matches, grouped_quotes, strategy_mode,
+                risk_snapshot=risk_snapshot,
             )
             if self._load_cancelled():
                 return
@@ -4292,6 +4428,21 @@ class BettingAdvisorApp(ctk.CTk):
             except Exception as exc:
                 logger.exception("Non-fatal: closing odds update failed")
                 warnings.append(f"Закрывающая линия: {exc}")
+            if self._load_cancelled():
+                return
+            try:
+                analysis_saved = save_analysis_candidates(analysis_candidates)
+            except Exception as exc:
+                logger.exception("Non-fatal: analysis log save failed")
+                analysis_saved = None
+                warnings.append(f"Журнал анализа: {exc}")
+            for sport in SPORT_CODES:
+                try:
+                    settle_analysis_log(sport)
+                except Exception as exc:
+                    logger.exception(
+                        "Non-fatal: analysis settlement failed for %s", sport,
+                    )
             if self._load_cancelled():
                 return
             prediction_summaries, summary_warnings = (
