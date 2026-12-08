@@ -1,6 +1,7 @@
 import math
 
 import customtkinter as ctk
+import tkinter as tk
 from tkinter import Canvas, StringVar, ttk
 
 from filters import favorite_match_key, format_local_datetime, verdict_status_tag
@@ -13,7 +14,20 @@ from predictor import (
     generate_match_analysis_summary,
     recommended_kelly_fraction,
 )
-from ui_theme import FONT_FAMILY, RADIUS, SPACING, _font, _tk_font_size, apply_window_icon
+from ui_theme import (
+    FONT_FAMILY,
+    RADIUS,
+    SPACING,
+    _font,
+    _tk_font_size,
+    apply_window_icon,
+    mono_font,
+)
+import ui_animations
+
+# Русские индикаторы формы в блоке «Последние матчи»: В — победа,
+# Н — ничья, П — поражение. Внутренние коды W/D/L не меняются.
+RESULT_LABELS = {"W": "В", "D": "Н", "L": "П"}
 
 
 def _best_odds_suffix(market, odds):
@@ -83,9 +97,81 @@ class _CollapsibleSection(ctk.CTkFrame):
         if self._is_open:
             self.toggle_button.configure(text=f"▾  {self._title}")
             self.content.pack(fill="x", pady=(2, 0))
+            self._animate_expand()
         else:
             self.toggle_button.configure(text=f"▸  {self._title}")
+            self._animate_collapse()
+
+    def _animate_expand(self):
+        """Плавное раскрытие содержимого секции (ease-out по высоте)."""
+        window = self._owner_window()
+        if window is None:
+            return
+        try:
+            window.update_idletasks()
+            target = self.content.winfo_reqheight()
+        except (tk.TclError, AttributeError):
+            return
+        if target <= 1:
+            return
+        try:
+            self.content.pack_propagate(False)
+            self.content.configure(height=0)
+        except (tk.TclError, AttributeError):
+            return
+        ui_animations.tween_height(
+            window, self.content, target, duration_ms=180,
+            on_done=self._release_height,
+        )
+
+    def _animate_collapse(self):
+        """Плавное сворачивание: высота к нулю, затем pack_forget."""
+        window = self._owner_window()
+        if window is None:
             self.content.pack_forget()
+            return
+        try:
+            window.update_idletasks()
+            start = self.content.winfo_height()
+        except (tk.TclError, AttributeError):
+            self.content.pack_forget()
+            return
+        if start <= 1:
+            self.content.pack_forget()
+            return
+        try:
+            self.content.pack_propagate(False)
+        except (tk.TclError, AttributeError):
+            self.content.pack_forget()
+            return
+
+        def finish():
+            self.content.pack_forget()
+            self._release_height()
+
+        ui_animations.tween_height(
+            window, self.content, 0, duration_ms=160, on_done=finish,
+        )
+
+    def _release_height(self):
+        """Вернуть секции автоматическую высоту после анимации."""
+        try:
+            self.content.pack_propagate(True)
+            self.content.configure(height=0)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _owner_window(self):
+        owner = self.master
+        while owner is not None:
+            try:
+                if isinstance(owner, (ctk.CTkToplevel, ctk.CTk,
+                                      tk.Toplevel, tk.Tk)):
+                    return owner
+                owner = owner.master
+            except (AttributeError, tk.TclError):
+                return None
+        return None
 
     def set_open(self, is_open):
         if is_open != self._is_open:
@@ -116,6 +202,7 @@ class EventCardView:
         self._history_row_labels = []
         self._history_muted_labels = []
         self._history_error_label = None
+        self._history_notice_label = None
         self._history_donuts = []
         self._history_subcards = []
         self._recent_rows = []
@@ -146,6 +233,7 @@ class EventCardView:
         app.event_windows[self.event_key] = window
 
         def close_window():
+            ui_animations.cancel(window)
             self._cancel_pending_refresh()
             app.event_windows.pop(self.event_key, None)
             app.open_event_card_widgets.pop(self.event_key, None)
@@ -415,7 +503,7 @@ class EventCardView:
         self.advice_prob_model = ctk.CTkLabel(
             self.advice_prob_row,
             text="",
-            font=_font(11, "bold"),
+            font=mono_font(11, "bold"),
             text_color=app.theme_colors["text"],
         )
         self.advice_prob_model.pack(side="left")
@@ -436,7 +524,7 @@ class EventCardView:
         self.advice_prob_market = ctk.CTkLabel(
             self.advice_prob_row,
             text="",
-            font=_font(11, "bold"),
+            font=mono_font(11, "bold"),
             text_color=app.theme_colors["text"],
         )
         self.advice_prob_market.pack(side="left")
@@ -458,7 +546,7 @@ class EventCardView:
         self.advice_ev = ctk.CTkLabel(
             self.advice_ev_row,
             text="",
-            font=_font(11, "bold"),
+            font=mono_font(11, "bold"),
             fg_color=app.theme_colors["card"],
             text_color=app.theme_colors["muted"],
             corner_radius=RADIUS["compact"],
@@ -482,7 +570,7 @@ class EventCardView:
         self.advice_stake = ctk.CTkLabel(
             self.advice_frame,
             text="",
-            font=_font(13, "bold"),
+            font=mono_font(13, "bold"),
             anchor="w",
             text_color=app.theme_colors["text"],
         )
@@ -930,7 +1018,7 @@ class EventCardView:
                 width=ring, outline=color,
             )
             start -= extent
-        summary = f"{wins}W-{draws}D-{losses}L"
+        summary = f"{wins}В-{draws}Н-{losses}П"
         canvas.create_text(
             size / 2, size / 2, text=summary,
             font=(FONT_FAMILY, _tk_font_size(11), "bold"),
@@ -982,6 +1070,9 @@ class EventCardView:
         if self._history_error_label is not None:
             self._history_error_label.destroy()
             self._history_error_label = None
+        if getattr(self, "_history_notice_label", None) is not None:
+            self._history_notice_label.destroy()
+            self._history_notice_label = None
         for frame in (
             self.home_history_column,
             self.away_history_column,
@@ -1012,6 +1103,25 @@ class EventCardView:
         self._render_recent_matches(
             self.away_history_column, history["away_recent"], "away"
         )
+        # Честная причина: откуда история и почему её может быть
+        # меньше запрошенной (данные источников, а не выдумка).
+        notice = history.get("notice") if isinstance(history, dict) else None
+        if notice:
+            self._history_notice_label = ctk.CTkLabel(
+                self.history_columns,
+                text=notice,
+                font=_font(10),
+                text_color=self.app.theme_colors["muted"],
+                anchor="w",
+                wraplength=520,
+                justify="left",
+            )
+            self._history_notice_label.grid(
+                row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0)
+            )
+            self._history_muted_labels.append(
+                self._history_notice_label
+            )
         self._update_history_donut("home", history["home_recent"])
         self._update_history_donut("away", history["away_recent"])
         head_to_head = history["head_to_head"]
@@ -1105,7 +1215,7 @@ class EventCardView:
         text_color, background = badge_colors[result]
         badge_label = ctk.CTkLabel(
             row,
-            text=result,
+            text=RESULT_LABELS.get(result, result),
             font=_font(10, "bold"),
             text_color=text_color,
             fg_color=background,
@@ -1130,7 +1240,8 @@ class EventCardView:
                     f"{format_local_datetime(match['match_date'])}  "
                     f"{display_team_name(match['home_team'])} "
                     f"{match['home_score']}:{match['away_score']} "
-                    f"{display_team_name(match['away_team'])}  {result}"
+                    f"{display_team_name(match['away_team'])}  "
+                    f"{RESULT_LABELS.get(result, result)}"
                 ),
                 result,
             )
@@ -1309,7 +1420,8 @@ class EventCardView:
                 if market_prob is not None else "Рынок (без маржи)  —"
             )
         )
-        self._draw_probability_bar()
+        # Полосы вероятностей плавно «наливаются» при обновлении совета.
+        self._animate_probability_bar()
         edge_pp = advice.get("edge_pp")
         self.advice_edge.configure(
             text=f"{edge_pp:+.1f} п.п." if edge_pp is not None else "п.п.  —",
@@ -1509,8 +1621,11 @@ class EventCardView:
             )
         return "\n".join(lines)
 
-    def _draw_probability_bar(self):
-        """Компактная шкала: полоса модели над полосой рынка без маржи."""
+    def _draw_probability_bar(self, fill_factor=1.0):
+        """Компактная шкала: полоса модели над полосой рынка без маржи.
+
+        ``fill_factor`` в [0, 1] — прогресс анимации заполнения.
+        """
         canvas = getattr(self, "advice_prob_canvas", None)
         if canvas is None:
             return
@@ -1544,12 +1659,24 @@ class EventCardView:
             if probability is None:
                 continue
             filled = max(
-                2, min(width, float(probability) * width)
+                2, min(width, float(probability) * width * fill_factor)
             )
             canvas.create_rectangle(
                 0, y0, filled, y0 + bar_height,
                 fill=self._hex(color), width=0,
             )
+
+    def _animate_probability_bar(self):
+        """Плавное заполнение полос вероятностей (350 мс, ease-out)."""
+        window = getattr(self, "window", None)
+        if window is None:
+            self._draw_probability_bar()
+            return
+        self._bar_fill_factor = 0.0
+        ui_animations.animate_progress(
+            window, duration_ms=350, steps=10,
+            update=self._draw_probability_bar,
+        )
 
     def _apply_advice_theme(self):
         colors = self.app.theme_colors

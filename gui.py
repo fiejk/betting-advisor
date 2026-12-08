@@ -17,6 +17,7 @@ import config
 from data_collector import (
     estimate_history_requests,
     fetch_and_save_football_history,
+    load_history_with_backfill,
 )
 from database import (
     close_connection_pool,
@@ -27,7 +28,6 @@ from database import (
     get_predictions_journal,
     get_risk_snapshot_rows,
     get_settled_prediction_rows,
-    get_team_recent_and_h2h,
     get_upcoming_matches,
     get_upcoming_odds,
     init_db,
@@ -87,8 +87,20 @@ from ui_theme import (
     _theme_color,
     _ttk_font,
     apply_window_icon,
+    mono_font,
+    resolve_fonts,
     tree_row_height,
 )
+import ui_animations
+
+# Текстовые бейджи колонки «Оценка»: чистый символ + статус вместо
+# длинного вердикта. Ключи — теги строк таблицы.
+VERDICT_BADGE_BY_TAG = {
+    "positive": "● СТАВИТЬ",
+    "negative": "⊘ ПРОПУСТИТЬ",
+    "unpriced": "◷ ОЖИДАНИЕ",
+    "model": "◐ ЛИНИЯ МОДЕЛИ",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +408,9 @@ ctk.set_default_color_theme("blue")
 class BettingAdvisorApp(ctk.CTk):
     def __init__(self):
         super().__init__()
+        # Выбрать Inter/Segoe UI (интерфейс) и Cascadia Mono/Consolas
+        # (числа) до создания виджетов.
+        resolve_fonts(self)
 
         self.title(
             f"Спортивная линия — аналитика прогнозов v{config.APP_VERSION}"
@@ -430,6 +445,9 @@ class BettingAdvisorApp(ctk.CTk):
         self._data_worker_finished.set()
         self._event_history_workers = set()
         self._event_history_workers_lock = threading.Lock()
+        # Ключи событий, для которых догрузка истории уже идёт: повторное
+        # открытие карточки не должно запускать второй сетевой обход.
+        self._event_history_fetching = set()
         self._cancel_event = threading.Event()
         self._pending_resize = None
         self._pending_resize_width = None
@@ -477,6 +495,7 @@ class BettingAdvisorApp(ctk.CTk):
         if self._closing:
             return
         self._closing = True
+        ui_animations.cancel_all()
         self._cancel_event.set()
         worker = self._worker_thread
         history_lock = self.__dict__.get("_event_history_workers_lock")
@@ -542,6 +561,11 @@ class BettingAdvisorApp(ctk.CTk):
             state.get("_closing", False)
             or cancel_event is not None and cancel_event.is_set()
         )
+
+    def _hex_theme(self, name):
+        """Единый hex-цвет текущей темы (для анимаций и tk.Canvas)."""
+        theme = self.__dict__.get("active_theme", "dark")
+        return _theme_color(name, theme)
 
     def _build_sidebar(self):
         self.sidebar = ctk.CTkFrame(
@@ -971,14 +995,20 @@ class BettingAdvisorApp(ctk.CTk):
 
         self.btn_refresh = ctk.CTkButton(
             self.toolbar,
-            text="Обновить линию",
+            text="↻ Обновить",
             command=self.load_data,
-            width=155,
-            height=36,
-            corner_radius=RADIUS["control"],
+            width=140,
+            height=32,
+            corner_radius=RADIUS["pill"],
             font=_font(12, "bold"),
             fg_color=self.theme_colors["accent"],
-            hover_color=self.theme_colors["selected"],
+            hover_color=self.theme_colors["accent_hover"],
+            border_width=1,
+            border_color=self.theme_colors["accent"],
+        )
+        ui_animations.hover_tween(
+            self.btn_refresh, "border_color",
+            self._hex_theme("accent"), self._hex_theme("accent_hover"),
         )
         self.btn_refresh.grid(
             row=0, column=0,
@@ -991,7 +1021,14 @@ class BettingAdvisorApp(ctk.CTk):
             values=list(MARKET_FILTERS),
             command=self._set_market_filter,
             font=_font(11),
-            corner_radius=RADIUS["compact"],
+            height=32,
+            corner_radius=RADIUS["pill"],
+            fg_color=self.theme_colors["card"],
+            selected_color=self.theme_colors["accent"],
+            selected_hover_color=self.theme_colors["accent_hover"],
+            unselected_color=self.theme_colors["card"],
+            unselected_hover_color=self.theme_colors["hover"],
+            text_color=self.theme_colors["muted"],
         )
         self.market_selector.set("Все рынки")
         self.market_selector.grid(
@@ -1009,22 +1046,40 @@ class BettingAdvisorApp(ctk.CTk):
             export_frame,
             text="⬇ CSV",
             width=92,
-            height=36,
-            corner_radius=RADIUS["control"],
+            height=32,
+            corner_radius=RADIUS["pill"],
             font=_font(12, "bold"),
+            fg_color=self.theme_colors["card"],
+            hover_color=self.theme_colors["hover"],
+            text_color=self.theme_colors["text"],
+            border_width=1,
+            border_color=self.theme_colors["border"],
             command=self._export_table_csv,
         )
         self.btn_export_csv.pack(side="left", padx=(0, 6))
+        ui_animations.hover_tween(
+            self.btn_export_csv, "border_color",
+            self._hex_theme("border"), self._hex_theme("faint"),
+        )
         self.btn_copy_table = ctk.CTkButton(
             export_frame,
             text="⧉ Копировать",
             width=118,
-            height=36,
-            corner_radius=RADIUS["control"],
+            height=32,
+            corner_radius=RADIUS["pill"],
             font=_font(12),
+            fg_color=self.theme_colors["card"],
+            hover_color=self.theme_colors["hover"],
+            text_color=self.theme_colors["text"],
+            border_width=1,
+            border_color=self.theme_colors["border"],
             command=self._copy_table_to_clipboard,
         )
         self.btn_copy_table.pack(side="left")
+        ui_animations.hover_tween(
+            self.btn_copy_table, "border_color",
+            self._hex_theme("border"), self._hex_theme("faint"),
+        )
 
         search_frame = ctk.CTkFrame(
             self.toolbar, fg_color="transparent"
@@ -1104,7 +1159,7 @@ class BettingAdvisorApp(ctk.CTk):
                 fg_color=self.theme_colors["card"],
                 border_color=self.theme_colors["border"],
                 border_width=1,
-                corner_radius=RADIUS["card"],
+                corner_radius=RADIUS["kpi"],
             )
             card.grid(
                 row=0, column=column, sticky="ew",
@@ -1114,18 +1169,18 @@ class BettingAdvisorApp(ctk.CTk):
             indicator = ctk.CTkLabel(
                 card,
                 text="●",
-                font=_font(11, "bold"),
+                font=_font(10, "bold"),
                 text_color=self.theme_colors[color],
             )
             indicator.grid(
                 row=0, column=0, sticky="w",
-                padx=(SPACING["card"], 6), pady=(SPACING["control"], 3)
+                padx=(SPACING["card"], 4), pady=(SPACING["control"], 3)
             )
             ctk.CTkLabel(
                 card,
                 text=badge,
-                font=_font(9, "bold"),
-                text_color=self.theme_colors["muted"],
+                font=_font(10, "bold"),
+                text_color=self.theme_colors["faint"],
                 anchor="w",
             ).grid(
                 row=0, column=1, sticky="w",
@@ -1144,8 +1199,11 @@ class BettingAdvisorApp(ctk.CTk):
             value = ctk.CTkLabel(
                 card,
                 text="—",
-                font=_font(20, "bold"),
-                text_color=self.theme_colors["text"],
+                font=mono_font(28, "bold"),
+                text_color=(
+                    self.theme_colors["accent"] if column == 0
+                    else self.theme_colors["text"]
+                ),
                 anchor="w",
             )
             value.grid(
@@ -1159,6 +1217,11 @@ class BettingAdvisorApp(ctk.CTk):
                 "color": color,
                 "indicator": indicator,
             })
+            # Плавная подсветка карточки при наведении (микро-анимация).
+            ui_animations.hover_tween(
+                card, "border_color",
+                self._hex_theme("border"), self._hex_theme("faint"),
+            )
 
         self.tree_frame = ctk.CTkFrame(
             self.matches_view,
@@ -1189,7 +1252,7 @@ class BettingAdvisorApp(ctk.CTk):
         style.configure(
             "Sports.Treeview.Heading",
             background=_theme_color("table_header", self.active_theme),
-            foreground=_theme_color("text", self.active_theme),
+            foreground=_theme_color("muted", self.active_theme),
             font=_ttk_font(TREE_HEADING_FONT_SIZE, "bold"),
             relief="flat",
         )
@@ -1352,7 +1415,9 @@ class BettingAdvisorApp(ctk.CTk):
             f"{roi:+.1f}%" if roi is not None else "—",
         )
         for card, value in zip(self.kpi_cards, values):
-            card["value"].configure(text=value)
+            # Count-Up (260 мс, ease-out): число пробегает от
+            # предыдущего значения к новому.
+            ui_animations.count_up(self, card["value"], value)
             card["frame"].configure(
                 fg_color=self.theme_colors["card"],
                 border_color=self.theme_colors["border"],
@@ -2912,8 +2977,15 @@ class BettingAdvisorApp(ctk.CTk):
             )
         }
         ctk.set_appearance_mode(theme)
-        self.configure(fg_color=colors["main"])
-        self.sidebar.configure(fg_color=colors["sidebar"])
+        # Плавный переход фона окна и сайдбара (160 мс, ease-out)
+        # вместо мгновенной перекраски.
+        ui_animations.tween_color(
+            self, self, "fg_color", colors["main"][0 if theme == "light" else 1]
+        )
+        ui_animations.tween_color(
+            self, self.sidebar, "fg_color",
+            colors["sidebar"][0 if theme == "light" else 1],
+        )
         self.all_matches_button.configure(
             hover_color=colors["hover"],
             text_color=colors["text"],
@@ -3931,7 +4003,7 @@ class BettingAdvisorApp(ctk.CTk):
                 # cooldown state when it delivers the final result.
                 return
             self._refresh_button_ready = True
-            self.btn_refresh.configure(state="normal", text="Обновить линию")
+            self.btn_refresh.configure(state="normal", text="↻ Обновить")
             return
         self._refresh_button_ready = False
         self.btn_refresh.configure(
@@ -3962,7 +4034,7 @@ class BettingAdvisorApp(ctk.CTk):
         if self.__dict__.get("_refresh_button_ready", True):
             return
         self._refresh_button_ready = True
-        self.btn_refresh.configure(state="normal", text="Обновить линию")
+        self.btn_refresh.configure(state="normal", text="↻ Обновить")
 
     def _refresh_window_note(self):
         """Human-readable window note so a long refresh does not look hung."""
@@ -4033,10 +4105,34 @@ class BettingAdvisorApp(ctk.CTk):
             text=f"Обновляю результаты, расписание и коэффициенты… "
                  f"({self._refresh_window_note()})"
         )
+        self._start_loading_pulse()
         self._worker_thread = threading.Thread(
             target=self.process_data, daemon=True
         )
         self._worker_thread.start()
+
+    def _start_loading_pulse(self):
+        """Пульсация акцента кнопки и статуса на время фоновой загрузки."""
+        self._stop_loading_pulse()
+        stoppers = [
+            ui_animations.pulse_start(
+                self, self.btn_refresh, "border_color",
+                self._hex_theme("accent"), self._hex_theme("accent_hover"),
+            ),
+            ui_animations.pulse_start(
+                self, self.status_label, "text_color",
+                self._hex_theme("muted"), self._hex_theme("accent"),
+            ),
+        ]
+        self._loading_pulse_stoppers = stoppers
+
+    def _stop_loading_pulse(self):
+        for stop in self.__dict__.get("_loading_pulse_stoppers") or ():
+            try:
+                stop()
+            except (tk.TclError, AttributeError, RuntimeError):
+                pass
+        self._loading_pulse_stoppers = []
 
     def _load_grouped_quotes(self):
         """Read the saved odds from the database, grouped per event."""
@@ -4554,6 +4650,7 @@ class BettingAdvisorApp(ctk.CTk):
 
         self._render_source_health()
         if status != "partial":
+            self._stop_loading_pulse()
             self._load_active = False
             self._apply_refresh_cooldown()
 
@@ -4576,14 +4673,19 @@ class BettingAdvisorApp(ctk.CTk):
             row_key = row.row_key
             desired_order.append(row_key)
             item = items_by_key.pop(row_key, None)
-            state = (row.values, row.tag)
+            # Колонка «Оценка»: компактный бейдж вместо длинного вердикта
+            # (CSV и сортировка используют исходные значения row.values).
+            values = (*row.values[:-1], VERDICT_BADGE_BY_TAG.get(
+                row.tag, row.values[-1]
+            ))
+            state = (values, row.tag)
             if item is None:
                 item = self.tree.insert(
-                    "", "end", values=row.values, tags=(row.tag,)
+                    "", "end", values=values, tags=(row.tag,)
                 )
                 item_to_key[item] = row_key
             elif self._tree_row_state.get(row_key) != state:
-                self.tree.item(item, values=row.values, tags=(row.tag,))
+                self.tree.item(item, values=values, tags=(row.tag,))
             rendered_items[item] = row.event_key
             rendered_item_by_key[row_key] = item
             row_state[row_key] = state
@@ -4656,10 +4758,15 @@ class BettingAdvisorApp(ctk.CTk):
     def _load_event_history(self, event_key, view, card):
         def load():
             try:
-                history = get_team_recent_and_h2h(
+                # История с авто-догрузкой: если в БД у участника меньше
+                # минимума матчей, воркер сам подтягивает последние
+                # завершённые игры (ESPN / Tennis Explorer results),
+                # сохраняет их без дубликатов и перечитывает выборку.
+                history = load_history_with_backfill(
                     card["sport"],
                     card["home_team"],
                     card["away_team"],
+                    league_name=card.get("league_name"),
                 )
             except Exception as exc:
                 logger.error(
@@ -4679,11 +4786,17 @@ class BettingAdvisorApp(ctk.CTk):
                     self._event_history_workers.discard(
                         threading.current_thread()
                     )
+                    self._event_history_fetching.discard(event_key)
                 if self.__dict__.get("_closing", False):
                     self._close_pool_if_idle()
 
+        # Повторное открытие карточки не запускает вторую догрузку:
+        # первая воркер-нить доставит результат через очередь.
         worker = threading.Thread(target=load, daemon=True)
         with self._event_history_workers_lock:
+            if event_key in self._event_history_fetching:
+                return
+            self._event_history_fetching.add(event_key)
             self._event_history_workers.add(worker)
         worker.start()
 

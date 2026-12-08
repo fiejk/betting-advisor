@@ -25,6 +25,12 @@ MATCHES_URL = (
     "https://www.tennisexplorer.com/matches/"
     "?type=all&year={year}&month={month}&day={day}"
 )
+# Страницы завершённых матчей: тот же табличный формат, что и
+# расписание, плюс td.result (выигранные сеты) и td.score (геймы).
+RESULTS_URL = (
+    "https://www.tennisexplorer.com/results/"
+    "?type=all&year={year}&month={month}&day={day}"
+)
 SOURCE_NAME = "tennisexplorer"
 SOURCE_TITLE = "Tennis Explorer"
 
@@ -100,8 +106,18 @@ class _ScheduleParser(HTMLParser):
         # Время стоит в ячейке ДО ссылки первого игрока, поэтому
         # запоминается на уровне строки матча.
         self._pending_time = None
+        # Поля страницы результатов: выигранные сеты и геймы по сетам
+        # для каждой из двух строк матча. <sup> внутри td.score —
+        # тай-брейк («7<sup>3</sup>»), его цифры в счёт не входят.
+        self._in_sup = False
+        self._row_results = []
+        self._row_scores = []
+        self._p1_sets = None
+        self._p1_scores = []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "sup":
+            self._in_sup = True
         attrs = dict(attrs)
         classes = (attrs.get("class") or "").split()
         if tag == "tr":
@@ -113,6 +129,8 @@ class _ScheduleParser(HTMLParser):
                 self._row_kind = "player1"
                 self._pending_time = None
                 self._course_values = []
+                self._row_results = []
+                self._row_scores = []
         elif tag == "td":
             self._cell_classes = classes
             self._buf = []
@@ -134,11 +152,15 @@ class _ScheduleParser(HTMLParser):
             self._buf = []
 
     def handle_data(self, data):
+        if self._in_sup:
+            return
         if self._href is not None or self._cell_classes is not None:
             self._buf.append(data)
 
     def handle_endtag(self, tag):
-        if tag == "a":
+        if tag == "sup":
+            self._in_sup = False
+        elif tag == "a":
             self._consume_link()
         elif tag == "td":
             self._consume_cell()
@@ -215,11 +237,30 @@ class _ScheduleParser(HTMLParser):
                 self._course_values.append(float(text))
             except ValueError:
                 pass
+        elif "result" in classes:
+            # td.result — выигранные сеты в строке игрока (страница
+            # результатов). Нечисловой текст (W/L, «—») оставит None:
+            # такие матчи в историю не попадают.
+            try:
+                self._row_results.append(int(text))
+            except ValueError:
+                self._row_results.append(None)
+        elif "score" in classes and self._row_kind in (
+            "player1", "player2"
+        ):
+            self._row_scores.append(text)
 
     def _finish_row(self):
+        if self._row_kind == "player1":
+            # Счёт первой строки матча нужен подклассу результатов;
+            # базовый парсер расписания его просто игнорирует.
+            self._p1_sets = self._row_results[:]
+            self._p1_scores = self._row_scores[:]
         if self._row_kind == "player2" and self._current is not None:
             self._flush_match()
         self._row_kind = None
+        self._row_results = []
+        self._row_scores = []
 
     def _flush_match(self):
         match = self._current
@@ -365,3 +406,172 @@ def dedupe_matches(matches):
         if key not in seen:
             seen[key] = match
     return list(seen.values())
+
+
+class _ResultsParser(_ScheduleParser):
+    """Разбор страницы «results» Tennis Explorer.
+
+    Формат совпадает с расписанием, но в каждой строке игрока есть
+    td.result (выигранные сеты) и td.score (геймы по сетам). Матч
+    попадает в результат только при известном победителе: оба числа
+    сетов числовые и разные. Отмены,walkover'ы без счёта и «висящие»
+    матчи отбрасываются — фиктивных результатов не создаётся.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self._p2_sets = None
+        self._p2_scores = []
+
+    def _finish_row(self):
+        if self._row_kind == "player2":
+            self._p2_sets = self._row_results[:]
+            self._p2_scores = self._row_scores[:]
+        super()._finish_row()
+
+    def _flush_match(self):
+        match = self._current
+        p1_sets, p2_sets = self._p1_sets, self._p2_sets
+        p1_scores, p2_scores = self._p1_scores, self._p2_scores
+        self._current = None
+        self._p1_sets = self._p2_sets = None
+        self._p1_scores = self._p2_scores = []
+        if (
+            not match
+            or not match.get("player1")
+            or not match.get("player2")
+            or not match.get("league")
+            or not match.get("time")
+        ):
+            return
+        if (
+            not p1_sets
+            or not p2_sets
+            or len(p1_sets) != 1
+            or len(p2_sets) != 1
+        ):
+            return
+        home_sets, away_sets = p1_sets[0], p2_sets[0]
+        if home_sets is None or away_sets is None or home_sets == away_sets:
+            # Нет счёта по сетам или победитель не определён.
+            return
+        games = _format_games_score(p1_scores, p2_scores)
+        match_id = match.get("match_id")
+        if match_id:
+            external_event_id = f"te-r-{match_id}"
+        else:
+            external_event_id = (
+                f"te-r-{match['player1']}-{match['player2']}-"
+                f"{_match_day_stamp(match['time'])}"
+            )
+        self.results.append(
+            {
+                "external_event_id": external_event_id,
+                "league": match["league"],
+                "tournament": match.get("tournament"),
+                "match_date": _parse_time(match["time"], self.day),
+                "home_team": match["player1"],
+                "away_team": match["player2"],
+                "home_sets": home_sets,
+                "away_sets": away_sets,
+                "games": games,
+            }
+        )
+
+
+def _format_games_score(p1_scores, p2_scores):
+    """Пары td.score двух строк → '7:6, 6:3' (тай-брейки отброшены)."""
+    pairs = []
+    for first, second in zip(p1_scores, p2_scores):
+        first = _leading_int(first)
+        second = _leading_int(second)
+        if first is None or second is None:
+            break
+        pairs.append(f"{first}:{second}")
+    return ", ".join(pairs)
+
+
+def _leading_int(text):
+    found = re.match(r"\s*(\d+)", str(text or ""))
+    return int(found.group(1)) if found else None
+
+
+def _match_day_stamp(time_text):
+    return re.sub(r"\D", "", str(time_text or "")) or "unknown"
+
+
+def parse_results_html(html_text, day):
+    """HTML страницы результатов одного дня → список завершённых матчей."""
+    parser = _ResultsParser()
+    parser.day = day
+    parser.feed(html_text)
+    return [
+        result for result in parser.results
+        if result["match_date"] is not None
+    ]
+
+
+def fetch_tennis_explorer_results(
+    day, session=None, timeout=_DEFAULT_TIMEOUT, days_back=10,
+    max_days=None,
+):
+    """Завершённые матчи Tennis Explorer за days_back дней до day.
+
+    Обходит страницы /results/ от предыднего дня вглубь прошлого.
+    Возвращает список словарей parse_results_html. Сетевые ошибки и
+    не-200 дают пропущенный день (не исключение); фиктивные матчи
+    не создаются никогда.
+    """
+    results = []
+    own_session = session is None
+    if own_session:
+        session = requests.Session()
+        session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+        )
+    limit = max(1, int(days_back))
+    if max_days is not None:
+        limit = min(limit, max(1, int(max_days)))
+    try:
+        for offset in range(1, limit + 1):
+            current_day = day - timedelta(days=offset)
+            url = RESULTS_URL.format(
+                year=current_day.year,
+                month=current_day.month,
+                day=current_day.day,
+            )
+            try:
+                response = session.get(url, timeout=timeout)
+            except requests.RequestException as exc:
+                logger.warning(
+                    "Tennis Explorer results %s не удался: %s",
+                    current_day, exc,
+                )
+                continue
+            if response.status_code != 200:
+                logger.warning(
+                    "Tennis Explorer results %s: HTTP %s",
+                    current_day, response.status_code,
+                )
+                continue
+            try:
+                results.extend(
+                    parse_results_html(response.text, current_day)
+                )
+            except Exception:
+                logger.exception(
+                    "Tennis Explorer results %s: не удалось разобрать",
+                    current_day,
+                )
+        return results
+    finally:
+        if own_session:
+            session.close()

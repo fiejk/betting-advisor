@@ -19,13 +19,14 @@ from pathlib import Path
 import re
 import sqlite3
 import statistics
+import unicodedata
 
 from config import SEASON_START_MONTH, get_app_data_dir
 
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 11
+_SCHEMA_VERSION = 12
 
 # v8: market-aware ensemble columns of predictions_history. Applied with a
 # guarded ALTER TABLE so existing v7 databases keep their rows intact.
@@ -442,6 +443,13 @@ def _create_schema(cur):
         CREATE INDEX IF NOT EXISTS idx_match_history_sport_match_date
         ON match_history (sport, match_date)
     """)
+    # Card recent-form lookup scans only completed matches, newest
+    # first; the partial index keeps that bounded and index-driven.
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_match_history_completed
+        ON match_history (sport, match_date DESC)
+        WHERE home_score IS NOT NULL AND away_score IS NOT NULL
+    """)
     cur.execute("""
         CREATE INDEX IF NOT EXISTS idx_current_odds_sport_match_date
         ON current_odds (sport, match_date)
@@ -490,6 +498,14 @@ def _migrate_schema(cur, from_version):
         _add_columns_if_missing(
             cur, "predictions_history", _V11_PREDICTION_COLUMNS
         )
+    # v12: partial index for the event card's recent-form lookup —
+    # only completed matches are scanned, newest first.
+    if from_version < 12:
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_match_history_completed
+            ON match_history (sport, match_date DESC)
+            WHERE home_score IS NOT NULL AND away_score IS NOT NULL
+        """)
 
 
 def init_db():
@@ -914,12 +930,68 @@ def get_upcoming_odds(sport, limit=500):
 # ---------------------------------------------------------------------------
 
 def _team_key(team_name):
-    """lower/trim key without a trailing fc/afc suffix, like _team_stats_key."""
-    return re.sub(
-        r"\s+(fc|afc)\.?$",
-        "",
-        re.sub(r"\s+", " ", str(team_name).strip().lower()),
+    """Folded key: lower/trim, diacritics stripped, fc/afc suffix off.
+
+    «Núñez R.» и «nunez r.» дают один ключ; регистр, диакритика,
+    точки и лишние пробелы не влияют на сравнение.
+    """
+    return _fold_name(
+        re.sub(r"\s+(fc|afc)\.?$", "", str(team_name).strip())
     )
+
+
+def _fold_name(name):
+    """casefold без диакритики, точек и лишних разделителей."""
+    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.casefold().replace(".", " ")
+    return " ".join(re.sub(r"[^\w\s]", " ", text).split())
+
+
+def _initials_compatible(key_a, key_b):
+    """Совпадение «Фамилия И.» ↔ «Имя Фамилия» (теннис/единоборства).
+
+    Оба ключа уже folded. Совпадение засчитывается только при равной
+    фамилии и непротиворечивых инициалах: «cunha j» и «joao cunha» —
+    один игрок, «joao cunha» и «joana cunha» — нет.
+    """
+    def parse(key):
+        tokens = key.split()
+        surname = next(
+            (token for token in reversed(tokens) if len(token) > 1), None
+        )
+        if surname is None:
+            return None
+        initials = {token for token in tokens if len(token) == 1}
+        given = {
+            token[0] for token in tokens
+            if len(token) > 1 and token != surname
+        }
+        return surname, initials, given, bool(initials)
+
+    first, second = parse(key_a), parse(key_b)
+    if first is None or second is None:
+        return False
+    if first[0] != second[0]:
+        return False
+    if not first[3] and not second[3]:
+        # Полные имена с одинаковой фамилией, но без инициалов уже не
+        # совпали дословно — это разные участники (Joao/Joana Cunha).
+        return False
+    if first[1] and not first[1] <= (second[1] | second[2]):
+        return False
+    if second[1] and not second[1] <= (first[1] | first[2]):
+        return False
+    return True
+
+
+def _names_match(key_a, key_b):
+    """Устойчивое сравнение имён: точное, алиас, инициалы."""
+    if key_a == key_b:
+        return True
+    if _canonical_team_key(key_a) == _canonical_team_key(key_b):
+        return True
+    return _initials_compatible(key_a, key_b)
 
 
 def _canonical_team_key(team_name):
@@ -936,6 +1008,13 @@ def _as_utc_date(value):
 
 def _team_stats_key(team_name):
     return _team_key(team_name)
+
+
+# Верхняя граница сканирования истории для карточки: последние
+# завершённые матчи спорта по индексу (sport, match_date). Форма
+# «последние 7–10 игр» не требует полной таблицы, а границы запроса
+# делают выборку постоянной по времени даже на большой истории.
+_HISTORY_SCAN_LIMIT = 1500
 
 
 def get_team_recent_and_h2h(sport, home_team, away_team, limit=10):
@@ -955,43 +1034,66 @@ def get_team_recent_and_h2h(sport, home_team, away_team, limit=10):
                   AND away_score IS NOT NULL
                   AND match_date <= ?
                 ORDER BY match_date DESC, id DESC
-            """, (sport, datetime.now(timezone.utc)))
+                LIMIT ?
+            """, (
+                sport,
+                datetime.now(timezone.utc),
+                max(_HISTORY_SCAN_LIMIT, limit * 3),
+            ))
             rows = cur.fetchall()
 
-        home_key = _team_stats_key(home_team)
-        away_key = _team_stats_key(away_team)
+        home_key = _team_key(home_team)
+        away_key = _team_key(away_team)
         home_recent = []
         away_recent = []
         head_to_head = []
         for row in rows:
-            row_home_key = _team_stats_key(row["home_team"])
-            row_away_key = _team_stats_key(row["away_team"])
-            if row_home_key == home_key or row_away_key == home_key:
-                if len(home_recent) < limit:
-                    home_recent.append({
-                        **row,
-                        "team_side": (
-                            "home" if row_home_key == home_key else "away"
-                        ),
-                    })
-            if row_home_key == away_key or row_away_key == away_key:
-                if len(away_recent) < limit:
-                    away_recent.append({
-                        **row,
-                        "team_side": (
-                            "home" if row_home_key == away_key else "away"
-                        ),
-                    })
+            row_home_key = _team_key(row["home_team"])
+            row_away_key = _team_key(row["away_team"])
+            home_in_row = (
+                _names_match(row_home_key, home_key)
+                or _names_match(row_away_key, home_key)
+            )
+            away_in_row = (
+                _names_match(row_home_key, away_key)
+                or _names_match(row_away_key, away_key)
+            )
+            if home_in_row and len(home_recent) < limit:
+                home_recent.append({
+                    **row,
+                    "team_side": (
+                        "home"
+                        if _names_match(row_home_key, home_key)
+                        else "away"
+                    ),
+                })
+            if away_in_row and len(away_recent) < limit:
+                away_recent.append({
+                    **row,
+                    "team_side": (
+                        "home"
+                        if _names_match(row_home_key, away_key)
+                        else "away"
+                    ),
+                })
             if (
-                home_key in (row_home_key, row_away_key)
-                and away_key in (row_home_key, row_away_key)
+                home_in_row
+                and away_in_row
                 and home_key != away_key
                 and len(head_to_head) < limit
             ):
                 head_to_head.append({
                     **row,
-                    "home_team_is_home": row_home_key == home_key,
+                    "home_team_is_home": (
+                        _names_match(row_home_key, home_key)
+                    ),
                 })
+            if (
+                len(home_recent) >= limit
+                and len(away_recent) >= limit
+                and len(head_to_head) >= limit
+            ):
+                break
         return {
             "home_recent": home_recent,
             "away_recent": away_recent,

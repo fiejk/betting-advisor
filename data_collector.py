@@ -1,6 +1,10 @@
-from datetime import timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, time as datetime_time, timezone
+from datetime import (
+    datetime,
+    time as datetime_time,
+    timedelta,
+    timezone,
+)
 import logging
 import math
 from threading import Lock, local
@@ -8,6 +12,7 @@ from threading import Lock, local
 import requests
 
 import config
+import tennis_provider
 from espn_client import (
     ATHLETE_SPORTS,
     ESPN_LEAGUES,
@@ -22,6 +27,7 @@ from espn_client import (
 from database import (
     add_match_results,
     get_last_collected_dates,
+    get_team_recent_and_h2h,
     set_collected_through,
 )
 
@@ -322,3 +328,161 @@ def fetch_and_save_football_history(
 
 if __name__ == "__main__":
     fetch_and_save_football_history()
+
+
+# ---------------------------------------------------------------------------
+# On-demand history for the event card («Последние матчи»)
+# ---------------------------------------------------------------------------
+
+# Сколько последних дней догружать при нехватке истории в БД.
+CARD_HISTORY_DAYS_BACK = 10
+# Минимум матчей у каждого участника, при котором догрузка не нужна.
+CARD_HISTORY_MIN_RECENT = 7
+
+
+def _espn_leagues_for_sport(sport, league_name=None):
+    """ESPN-коды лиг спорта; при совпадении названия — только они."""
+    exact = [
+        code for code, meta in ESPN_LEAGUES.items()
+        if meta["sport"] == sport and meta["league_name"] == league_name
+    ]
+    if exact:
+        return exact
+    return [
+        code for code, meta in ESPN_LEAGUES.items()
+        if meta["sport"] == sport
+    ]
+
+
+def fetch_and_save_espn_history(sport, league_name=None, days_back=None,
+                                today=None):
+    """Догрузить завершённые матчи ESPN за последние days_back дней.
+
+    Используется карточкой события, когда в БД у участника меньше
+    минимума матчей. Прогресс глобального сбора (collection_progress)
+    не затрагивается: полный обход сезона по-прежнему перепроверит эти
+    дни с перекрытием. Возвращает число новых сохранённых результатов.
+    """
+    days_back = days_back or CARD_HISTORY_DAYS_BACK
+    today = today or datetime.now(timezone.utc).date()
+    range_start = today - timedelta(days=max(1, int(days_back)) - 1)
+    saved_total = 0
+    session = requests.Session()
+    try:
+        for league in _espn_leagues_for_sport(sport, league_name):
+            results = _completed_results_for_range(
+                league, range_start, today, session
+            )
+            if results:
+                saved_total += add_match_results(results)
+    finally:
+        session.close()
+    return saved_total
+
+
+def fetch_and_save_tennis_history(days_back=None, today=None):
+    """Догрузить завершённые теннисные матчи Tennis Explorer.
+
+    Источник расписания тенниса не отдаёт счёта завершённых игр через
+    ESPN (пустые турниры-заглушки), поэтому история берётся со страниц
+    «results» Tennis Explorer и сохраняется в match_history без
+    дубликатов (ON CONFLICT DO NOTHING).
+    """
+    days_back = days_back or CARD_HISTORY_DAYS_BACK
+    today = today or datetime.now(timezone.utc).date()
+    completed = tennis_provider.fetch_tennis_explorer_results(
+        today, days_back=days_back
+    )
+    if not completed:
+        return 0
+    rows = []
+    for result in completed:
+        home_sets, away_sets = result["home_sets"], result["away_sets"]
+        rows.append((
+            "tennis",
+            result["match_date"],
+            result["home_team"],
+            result["away_team"],
+            home_sets,
+            away_sets,
+            "home" if home_sets > away_sets else "away",
+            result["league"],
+        ))
+    return add_match_results(rows)
+
+
+def fetch_and_save_recent_history(sport, league_name=None, days_back=None,
+                                  today=None):
+    """Точечная догрузка истории для карточки (все виды спорта)."""
+    if sport == "tennis":
+        return fetch_and_save_tennis_history(
+            days_back=days_back, today=today
+        )
+    return fetch_and_save_espn_history(
+        sport, league_name=league_name, days_back=days_back, today=today
+    )
+
+
+def load_history_with_backfill(
+    sport, home_team, away_team, league_name=None, limit=10,
+    min_recent=None, days_back=None,
+):
+    """История карточки с автоматической догрузкой при нехватке.
+
+    Сначала читается локальная БД. Если у кого-то из участников меньше
+    min_recent сыгранных матчей, в фоне (вызывающий воркер) догружаются
+    последние завершённые матчи — ESPN для командных видов спорта и
+    UFC, страницы результатов Tennis Explorer для тенниса — и выборка
+    повторяется. Поле ``notice`` честно объясняет, откуда история и
+    почему её может быть меньше запрошенной.
+    """
+    min_recent = CARD_HISTORY_MIN_RECENT if min_recent is None else min_recent
+    history = get_team_recent_and_h2h(sport, home_team, away_team, limit)
+    notices = []
+    if (
+        len(history["home_recent"]) >= min_recent
+        and len(history["away_recent"]) >= min_recent
+    ):
+        return history
+
+    saved = 0
+    fetch_error = None
+    try:
+        saved = fetch_and_save_recent_history(
+            sport, league_name=league_name, days_back=days_back
+        )
+    except Exception as exc:
+        fetch_error = exc
+        logger.warning(
+            "Догрузка истории %s/%s не удалась: %s",
+            sport, league_name, exc,
+        )
+    if saved:
+        # Новые результаты могли относиться и к другим парам — после
+        # записи всегда перечитываем выборку.
+        history = get_team_recent_and_h2h(sport, home_team, away_team, limit)
+        notices.append(
+            f"История догружена: +{saved} завершённых матчей."
+        )
+    elif fetch_error is not None:
+        notices.append(
+            "Догрузка истории недоступна "
+            f"({type(fetch_error).__name__}): показаны данные из базы."
+        )
+    else:
+        notices.append(
+            "За последние дни новых завершённых матчей не найдено."
+        )
+
+    missing = []
+    if len(history["home_recent"]) < min_recent:
+        missing.append(home_team)
+    if len(history["away_recent"]) < min_recent:
+        missing.append(away_team)
+    if missing:
+        notices.append(
+            "Найдено меньше {} матчей для: {}. История может быть "
+            "неполной.".format(min_recent, ", ".join(missing))
+        )
+    history["notice"] = " ".join(notices)
+    return history

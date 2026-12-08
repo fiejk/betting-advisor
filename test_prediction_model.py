@@ -3896,6 +3896,7 @@ class GUIWorkerLifecycleTests(unittest.TestCase):
         app.event_history_queue = queue.Queue()
         app._event_history_workers = set()
         app._event_history_workers_lock = Lock()
+        app._event_history_fetching = set()
         view = Mock()
         card = {
             "sport": "football",
@@ -3905,7 +3906,9 @@ class GUIWorkerLifecycleTests(unittest.TestCase):
         history = {"home_recent": [], "away_recent": [], "head_to_head": []}
 
         with (
-            patch.object(gui, "get_team_recent_and_h2h", return_value=history),
+            patch.object(
+                gui, "load_history_with_backfill", return_value=history
+            ),
             patch.object(gui.threading, "Thread") as thread_factory,
         ):
             gui.BettingAdvisorApp._load_event_history(
@@ -5231,7 +5234,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 version = connection.execute(
                     "SELECT MAX(version) FROM schema_version"
                 ).fetchone()[0]
-                self.assertEqual(version, 11)
+                self.assertEqual(version, 12)
             finally:
                 connection.close()
 
@@ -5394,14 +5397,17 @@ class ThemeColorTests(unittest.TestCase):
             gui._theme_color("table", "dark"),
             gui.THEME_COLORS["table"][1],
         )
-        self.assertEqual(gui._theme_color("main", "dark"), "#0D1017")
-        self.assertEqual(gui._theme_color("card", "dark"), "#141822")
-        self.assertEqual(gui._theme_color("border", "dark"), "#232A3B")
-        self.assertEqual(gui._theme_color("accent", "dark"), "#3B82F6")
-        self.assertEqual(gui._theme_color("positive", "dark"), "#10B981")
-        self.assertEqual(gui._theme_color("main", "light"), "#F4F6FA")
+        self.assertEqual(gui._theme_color("main", "dark"), "#0B0D14")
+        self.assertEqual(gui._theme_color("sidebar", "dark"), "#11131E")
+        self.assertEqual(gui._theme_color("card", "dark"), "#161926")
+        self.assertEqual(gui._theme_color("hover", "dark"), "#1E2233")
+        self.assertEqual(gui._theme_color("border", "dark"), "#23273A")
+        self.assertEqual(gui._theme_color("accent", "dark"), "#5B5CE6")
+        self.assertEqual(gui._theme_color("positive", "dark"), "#34D399")
+        self.assertEqual(gui._theme_color("main", "light"), "#F4F6FB")
         self.assertEqual(gui._theme_color("card", "light"), "#FFFFFF")
         self.assertEqual(gui._theme_color("border", "light"), "#E2E8F0")
+        self.assertEqual(gui._theme_color("accent", "light"), "#5B5CE6")
         self.assertIs(gui.THEME_COLORS, ui_theme.THEME_COLORS)
 
     def test_theme_tokens_include_card_spacing_and_radii(self):
@@ -5442,7 +5448,7 @@ class ThemeColorTests(unittest.TestCase):
 
         widget = SimpleNamespace(tk=FakeTk(2.0))
 
-        self.assertEqual(ui_theme.tree_row_height(widget), 54)
+        self.assertEqual(ui_theme.tree_row_height(widget), 63)
         self.assertEqual(widget.tk.asserted_args, ("tk", "scaling"))
 
 
@@ -6379,7 +6385,7 @@ class RefreshCooldownTests(unittest.TestCase):
 
         self.assertEqual(
             app.btn_refresh.configure.call_args.kwargs,
-            {"state": "normal", "text": "Обновить линию"},
+            {"state": "normal", "text": "↻ Обновить"},
         )
         app.after.assert_not_called()
 
@@ -6402,7 +6408,7 @@ class RefreshCooldownTests(unittest.TestCase):
 
         self.assertEqual(
             app.btn_refresh.configure.call_args.kwargs,
-            {"state": "normal", "text": "Обновить линию"},
+            {"state": "normal", "text": "↻ Обновить"},
         )
         self.assertTrue(app._refresh_button_ready)
 
@@ -6441,7 +6447,7 @@ class RefreshCooldownTests(unittest.TestCase):
 
         self.assertEqual(
             app.btn_refresh.configure.call_args.kwargs,
-            {"state": "normal", "text": "Обновить линию"},
+            {"state": "normal", "text": "↻ Обновить"},
         )
 
 
@@ -6531,7 +6537,7 @@ class MigrationV8Tests(unittest.TestCase):
             self.assertIn("market_prob", columns)
             self.assertIn("closing_odds", columns)
             self.assertIn("model_version", columns)
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 12)
 
     def test_v7_database_migrates_without_losing_rows(self):
         with TemporaryDirectory() as tmp:
@@ -6608,7 +6614,7 @@ class MigrationV8Tests(unittest.TestCase):
                     columns,
                 )
                 self.assertEqual(kept, [(2.0, 0.6, "won")])
-                self.assertEqual(version, 11)
+                self.assertEqual(version, 12)
             finally:
                 os.environ.pop("BETTING_ADVISOR_DB", None)
                 database.close_connection_pool()
