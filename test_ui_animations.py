@@ -139,7 +139,9 @@ class AnimationRegistryTests(unittest.TestCase):
         self.assertEqual(ui_animations.active_count(), 0)
 
     def test_tween_color_with_non_color_falls_back_to_target(self):
-        frame = tk.Frame(self.root, bg="SystemButtonFace")
+        # «gray» — валидное имя цвета на всех платформах, но не hex:
+        # tween_color должен просто выставить целевой цвет.
+        frame = tk.Frame(self.root, bg="gray")
         ui_animations.tween_color(
             self.root, frame, "bg", "#161926", duration_ms=40, steps=3,
         )

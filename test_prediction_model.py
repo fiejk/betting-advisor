@@ -19,6 +19,15 @@ from unittest.mock import Mock, patch
 
 import requests
 
+try:
+    _probe = __import__("tkinter").Tk()
+    _probe.destroy()
+    TK_AVAILABLE = True
+except Exception:
+    # На CI без дисплея (ubuntu-latest без xvfb) Tk недоступен —
+    # реальные рендеры карточки и темы пропускаются, а не падают.
+    TK_AVAILABLE = False
+
 
 @contextmanager
 def _temp_database():
@@ -4415,6 +4424,7 @@ class GUIRenderingOptimizationTests(unittest.TestCase):
         sys.platform == "darwin" and os.environ.get("CI") == "true",
         "Headless macOS runner has no WindowServer",
     )
+    @unittest.skipUnless(TK_AVAILABLE, "Tk display is not available")
     def test_event_card_renders_team_history_in_both_themes(self):
         """Building a card with real history must not raise TclError.
 
@@ -5485,6 +5495,7 @@ class ThemeApplyTests(unittest.TestCase):
         sys.platform == "darwin" and os.environ.get("CI") == "true",
         "Headless macOS runner has no WindowServer",
     )
+    @unittest.skipUnless(TK_AVAILABLE, "Tk display is not available")
     def test_apply_theme_configures_real_treeview_for_both_themes(self):
         app = object.__new__(gui.BettingAdvisorApp)
         for name in self._MOCK_WIDGETS:
