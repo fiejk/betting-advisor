@@ -575,3 +575,173 @@ def fetch_tennis_explorer_results(
     finally:
         if own_session:
             session.close()
+
+
+# ---------------------------------------------------------------------------
+# Резервный источник: BetExplorer (страховка на случай переезда
+# Tennis Explorer). Открытые страницы без API-ключа и антибота;
+# структура строк: tr[data-fro][data-dt] с игроками, кэфами в
+# data-odd и счётом для завершённых матчей.
+# ---------------------------------------------------------------------------
+
+BETEXPLORER_NEXT_URL = "https://www.betexplorer.com/next/tennis/"
+BETEXPLORER_RESULTS_URL = "https://www.betexplorer.com/tennis/results/"
+SOURCE_NAME_BETEXPLORER = "betexplorer"
+SOURCE_TITLE_BETEXPLORER = "BetExplorer (резерв)"
+
+_BETEXPLORER_ROW_RE = re.compile(
+    r'<tr data-fro="[^"]*" data-dt="([^"]+)"[^>]*>(.*?)</tr>', re.S
+)
+# Префикс типа тура в href матча → лига модели. Пары проверены живой
+# страницей: atp-singles, challenger-men-singles, itf-women-singles и
+# т.п.; парные (doubles) отбрасываются целиком.
+_BETEXPLORER_TOUR_LEAGUE = (
+    ("challenger", "Challenger"),
+    ("itf", "ITF"),
+    ("wta", "WTA"),
+    ("atp", "ATP"),
+)
+
+
+def _betexplorer_teams(row):
+    """Пары (сторона, игрок) строки; None для парных и битых строк."""
+    teams = re.findall(
+        r'table-main__teamLine--(home|away)"[^>]*>(?:<strong>)?([^<]+)',
+        row,
+    )
+    if len(teams) != 2:
+        return None
+    (side1, player1), (side2, player2) = teams
+    if side1 == side2 or "/" in player1 or "/" in player2:
+        # Парные матчи: модель считает одиночные встречи.
+        return None
+    return player1.strip(), player2.strip()
+
+
+def _betexplorer_row_context(row):
+    """(тур-тип, id матча) из href строки; None при сбое."""
+    href = re.search(r'href="(/tennis/[^"]+)"', row)
+    if not href:
+        return None
+    parts = href.group(1).strip("/").split("/")
+    if len(parts) < 4:
+        return None
+    return parts[1], parts[-1]
+
+
+def parse_betexplorer_html(html_text, mode):
+    """HTML BetExplorer → список матчей; mode 'schedule' | 'results'.
+
+    Расписание — строки без пометки FIN (будущие матчи, кэфы в
+    data-odd); результаты — только FIN с числовым счётом по сетам.
+    Никаких фиктивных матчей: битые строки и пары без счёта
+    отбрасываются.
+    """
+    if mode not in ("schedule", "results"):
+        raise ValueError("mode must be 'schedule' or 'results'")
+    matches = []
+    for dt_text, row in _BETEXPLORER_ROW_RE.findall(html_text):
+        is_finished = "table-main__time--fin" in row
+        if (mode == "schedule") == is_finished:
+            continue
+        teams = _betexplorer_teams(row)
+        context = _betexplorer_row_context(row)
+        if teams is None or context is None:
+            continue
+        tour_type, match_id = context
+        if "doubles" in tour_type:
+            continue
+        league = next(
+            (
+                base for prefix, base in _BETEXPLORER_TOUR_LEAGUE
+                if tour_type.startswith(prefix)
+            ),
+            None,
+        )
+        if league is None:
+            continue
+        try:
+            day, month, year, hour, minute = (
+                int(part) for part in dt_text.split(",")
+            )
+            # Время страницы — CET (как у Tennis Explorer).
+            match_date = _cet_to_utc(
+                datetime(year, month, day, hour, minute)
+            )
+        except (TypeError, ValueError):
+            continue
+        match = {
+            "external_event_id": f"be-{match_id}",
+            "league": league,
+            "tournament": None,
+            "match_date": match_date,
+            "home_team": teams[0],
+            "away_team": teams[1],
+            "odds_home": None,
+            "odds_away": None,
+        }
+        odds = re.findall(r'data-odd="([\d.]+)"', row)
+        if len(odds) >= 2:
+            match["odds_home"] = float(odds[0])
+            match["odds_away"] = float(odds[1])
+        if mode == "results":
+            score = re.search(
+                r'table-main__result[^>]*>\s*<a[^>]*>\s*<strong>'
+                r'(\d+):(\d+)</strong>',
+                row,
+            )
+            if not score:
+                continue
+            home_sets, away_sets = int(score.group(1)), int(score.group(2))
+            if home_sets == away_sets:
+                continue
+            match["home_sets"] = home_sets
+            match["away_sets"] = away_sets
+            partial = re.search(
+                r'table-main__partial[^>]*>\s*\(([^)]+)\)', row
+            )
+            match["games"] = partial.group(1) if partial else ""
+        matches.append(match)
+    return matches
+
+
+def fetch_betexplorer_tennis(
+    mode="schedule", session=None, timeout=_DEFAULT_TIMEOUT,
+):
+    """Матчи BetExplorer ('schedule' | 'results'); [] при сбоях."""
+    url = (
+        BETEXPLORER_NEXT_URL if mode == "schedule"
+        else BETEXPLORER_RESULTS_URL
+    )
+    own_session = session is None
+    if own_session:
+        session = requests.Session()
+        session.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+        )
+    try:
+        try:
+            response = session.get(url, timeout=timeout)
+        except requests.RequestException as exc:
+            logger.warning("BetExplorer запрос %s не удался: %s", url, exc)
+            return []
+        if response.status_code != 200:
+            logger.warning(
+                "BetExplorer %s: HTTP %s", url, response.status_code
+            )
+            return []
+        try:
+            return parse_betexplorer_html(response.text, mode)
+        except Exception:
+            logger.exception("BetExplorer %s: не удалось разобрать", url)
+            return []
+    finally:
+        if own_session:
+            session.close()

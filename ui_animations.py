@@ -462,3 +462,119 @@ def tween_height(owner, widget, target_height, duration_ms=200, steps=8,
         state["after_id"] = schedule(owner, interval, step)
 
     state["after_id"] = schedule(owner, interval, step)
+
+
+# ---------------------------------------------------------------------------
+# Toast-уведомления о новых сигналах «● СТАВИТЬ».
+# ---------------------------------------------------------------------------
+
+
+class SignalToast:
+    """Всплывающее уведомление в правом нижнем углу окна.
+
+    Плавное появление (alpha), автоскрытие через ``autohide_ms`` и
+    переход к матчу по клику через ``on_click``. Все таймеры идут
+    через реестр ui_animations: при закрытии окна-владельца
+    cancel_all() гасит их до того, как колбэки тронут виджеты.
+    """
+
+    FADE_STEP_MS = 30
+    FADE_STEPS = 7
+    MARGIN = 24
+
+    def __init__(
+        self, master, title, message, on_click=None, autohide_ms=6000,
+        bg="#232741", fg="#F5F6FA", accent="#5B5CE6", offset_y=0,
+    ):
+        self._on_click = on_click
+        self._closed = False
+        self._alpha = 0.0
+        self.offset_y = offset_y
+        self.window = tk.Toplevel(master)
+        self.window.withdraw()
+        try:
+            self.window.overrideredirect(True)
+            self.window.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(
+            self.window, bg=bg,
+            highlightbackground=accent, highlightthickness=1,
+        )
+        frame.pack(fill="both", expand=True)
+        self._title_label = tk.Label(
+            frame, text=title, bg=bg, fg=accent, anchor="w",
+            font=("Segoe UI", 10, "bold"), justify="left",
+        )
+        self._title_label.pack(fill="x", padx=14, pady=(10, 2))
+        self._message_label = tk.Label(
+            frame, text=message, bg=bg, fg=fg, anchor="w",
+            font=("Segoe UI", 10), justify="left", wraplength=300,
+        )
+        self._message_label.pack(fill="x", padx=14, pady=(0, 10))
+        for widget in (self.window, frame, self._title_label,
+                       self._message_label):
+            widget.bind("<Button-1>", self._handle_click)
+            widget.configure(cursor="hand2")
+        self._place_bottom_right()
+        self._set_alpha(0.0)
+        self.window.deiconify()
+        schedule(self.window, 0, self._fade_in)
+        schedule(self.window, autohide_ms, self._close)
+
+    # -- размещение ----------------------------------------------------
+
+    def _place_bottom_right(self):
+        try:
+            self.window.update_idletasks()
+            width = max(self.window.winfo_reqwidth(), 320)
+            height = self.window.winfo_reqheight()
+            x = (
+                self.window.master.winfo_rootx()
+                + self.window.master.winfo_width()
+                - width - self.MARGIN
+            )
+            y = (
+                self.window.master.winfo_rooty()
+                + self.window.master.winfo_height()
+                - height - self.MARGIN - self.offset_y
+            )
+            self.window.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        except tk.TclError:
+            pass
+
+    # -- анимация и закрытие -------------------------------------------
+
+    def _set_alpha(self, value):
+        self._alpha = value
+        try:
+            self.window.attributes("-alpha", value)
+        except (tk.TclError, KeyError):
+            pass  # платформа без alpha: показываем без плавности
+
+    def _fade_in(self):
+        if self._closed:
+            return
+        step = 1.0 / self.FADE_STEPS
+        target = min(1.0, self._alpha + step)
+        self._set_alpha(target)
+        if target < 1.0:
+            schedule(self.window, self.FADE_STEP_MS, self._fade_in)
+
+    def _handle_click(self, _event):
+        callback = self._on_click
+        self._close()
+        if callback is not None:
+            try:
+                callback()
+            except tk.TclError:
+                pass
+
+    def _close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass

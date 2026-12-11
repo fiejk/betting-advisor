@@ -88,7 +88,7 @@ def _build_db_config(environ):
 
 DB_CONFIG = _build_db_config(os.environ)
 
-APP_VERSION = "6.0.0"
+APP_VERSION = "6.2.0"
 
 # Страница поддержки проекта (Boosty). Открывается кнопкой в сайдбаре.
 SUPPORT_URL = "https://boosty.to"

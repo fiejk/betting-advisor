@@ -386,13 +386,20 @@ def fetch_and_save_tennis_history(days_back=None, today=None):
     Источник расписания тенниса не отдаёт счёта завершённых игр через
     ESPN (пустые турниры-заглушки), поэтому история берётся со страниц
     «results» Tennis Explorer и сохраняется в match_history без
-    дубликатов (ON CONFLICT DO NOTHING).
+    дубликатов (ON CONFLICT DO NOTHING). Если Tennis Explorer недоступен
+    — резервный источник BetExplorer (страховка на переезд TE).
     """
     days_back = days_back or CARD_HISTORY_DAYS_BACK
     today = today or datetime.now(timezone.utc).date()
     completed = tennis_provider.fetch_tennis_explorer_results(
         today, days_back=days_back
     )
+    if not completed:
+        try:
+            completed = tennis_provider.fetch_betexplorer_tennis("results")
+        except Exception:
+            logger.exception("BetExplorer results fetch failed")
+            completed = []
     if not completed:
         return 0
     rows = []

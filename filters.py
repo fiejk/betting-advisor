@@ -171,6 +171,21 @@ def prepare_display_row(match, result, market_index, sport_names):
     verdict = result["verdict"]
     status_tag = result.get("status_tag") or verdict_status_tag(verdict, odds)
     updated_at = result.get("last_updated_at")
+    odds_label = f"{odds:.2f}" if odds is not None else "—"
+    opening_odds = result.get("opening_odds")
+    if odds is not None and opening_odds:
+        try:
+            opening_value = float(opening_odds)
+        except (TypeError, ValueError):
+            opening_value = None
+        if (
+            opening_value is not None and opening_value > 1.0 and odds > 1.0
+        ):
+            change = odds / opening_value - 1.0
+            if abs(change) >= 0.02:
+                odds_label = (
+                    f"{odds_label} {'↓' if change < 0 else '↑'}"
+                )
     return DisplayRow(
         match_label=(
             f"{sport_names[sport]}  ·  {league_name}  ·  "
@@ -182,7 +197,7 @@ def prepare_display_row(match, result, market_index, sport_names):
             format_local_datetime(updated_at) if updated_at else "—"
         ),
         outcome=result["outcome"],
-        odds_label=f"{odds:.2f}" if odds is not None else "—",
+        odds_label=odds_label,
         probability_label=(
             f"{probability * 100:.1f}%" if probability is not None else "—"
         ),

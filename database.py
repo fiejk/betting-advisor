@@ -26,7 +26,7 @@ from config import SEASON_START_MONTH, get_app_data_dir
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 12
+_SCHEMA_VERSION = 13
 
 # v8: market-aware ensemble columns of predictions_history. Applied with a
 # guarded ALTER TABLE so existing v7 databases keep their rows intact.
@@ -52,6 +52,13 @@ _V11_PREDICTION_COLUMNS = (
     ("confidence_level", "TEXT"),
     ("uncertainty", "TEXT"),
     ("stake_fraction", "REAL"),
+)
+
+# v13: opening_odds — первый зафиксированный коэффициент события.
+# Заполняется при самой первой вставке строки и больше никогда не
+# перезаписывается: движение линии считается от него.
+_V13_ODDS_COLUMNS = (
+    ("opening_odds", "REAL"),
 )
 
 _MEMORY_CONNECTION = None
@@ -284,6 +291,7 @@ def _create_schema(cur):
             market_line REAL NOT NULL DEFAULT 0,
             selection TEXT NOT NULL DEFAULT 'home',
             odds REAL,
+            opening_odds REAL,
             home_odds REAL,
             away_odds REAL,
             draw_odds REAL,
@@ -507,6 +515,10 @@ def _migrate_schema(cur, from_version):
             WHERE home_score IS NOT NULL AND away_score IS NOT NULL
         """)
 
+    # v13: opening_odds — первый зафиксированный кэф без перезаписи.
+    if from_version < 13:
+        _add_columns_if_missing(cur, "current_odds", _V13_ODDS_COLUMNS)
+
 
 def init_db():
     """Create the schema and record the layout version once per file."""
@@ -722,9 +734,11 @@ def save_current_odds(odds_rows):
                 INSERT INTO current_odds (
                     external_event_id, sport, match_date, home_team, away_team,
                     bookmaker_key, bookmaker, market_type, market_line,
-                    selection, odds, last_updated_at, league_name
+                    selection, odds, last_updated_at, league_name,
+                    opening_odds
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?)
                 ON CONFLICT {target}
                 DO UPDATE SET
                     match_date = EXCLUDED.match_date,
@@ -732,9 +746,18 @@ def save_current_odds(odds_rows):
                     away_team = EXCLUDED.away_team,
                     bookmaker = EXCLUDED.bookmaker,
                     odds = EXCLUDED.odds,
+                    opening_odds = COALESCE(
+                        current_odds.opening_odds, EXCLUDED.opening_odds
+                    ),
                     last_updated_at = EXCLUDED.last_updated_at,
                     league_name = EXCLUDED.league_name
             """
+            # opening_odds при первой вставке = текущий кэф; при последующих
+            # обновлениях COALESCE хранит первый зафиксированный кэф.
+
+            def _with_opening(row):
+                return (*row, row[10])
+
             if identified_rows:
                 cur.executemany(
                     upsert_sql.format(target="""
@@ -743,7 +766,7 @@ def save_current_odds(odds_rows):
                             market_type, market_line, selection
                         )
                     """),
-                    identified_rows,
+                    [_with_opening(row) for row in identified_rows],
                 )
             if legacy_rows:
                 # ON CONFLICT never fires on a NULL key, so legacy rows
@@ -756,7 +779,7 @@ def save_current_odds(odds_rows):
                             away_team, market_type, market_line, selection
                         ) WHERE external_event_id IS NULL
                     """),
-                    legacy_rows,
+                    [_with_opening(row) for row in legacy_rows],
                 )
         conn.commit()
         return len(odds_rows)
@@ -903,6 +926,7 @@ def get_upcoming_odds(sport, limit=500):
                        odds_row.bookmaker, odds_row.last_updated_at,
                        odds_row.bookmaker_key, odds_row.market_type,
                        odds_row.market_line, odds_row.selection, odds_row.odds,
+                       odds_row.opening_odds,
                        odds_row.league_name, fixture.home_record,
                        fixture.away_record
                 FROM current_odds AS odds_row

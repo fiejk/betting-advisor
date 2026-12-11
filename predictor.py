@@ -27,7 +27,7 @@ SMOOTHING_MATCHES = 5.0
 MAX_GOALS = 12
 # Version tag stored with every saved prediction: it lets the accuracy
 # page and the calibration trainer tell pre/post v5.6.0 rows apart.
-MODEL_VERSION = "market-aware-ensemble-6.0.0"
+MODEL_VERSION = "market-aware-ensemble-6.2.0"
 # Tennis: a standard K-factor Elo over the stored season history rates
 # the players for the two-way match-winner model (tennis has no draws).
 TENNIS_BASE_ELO = 1500.0
@@ -842,6 +842,53 @@ def _score_matrix(home_distribution, away_distribution):
     ]
 
 
+# Dixon–Coles: корреляционная поправка низких счётов Пуассона.
+# Независимый Пуассон недооценивает ничьи 0:0 и 1:1; отрицательный rho
+# перераспределяет массу к этим счётам. Величины консервативные и
+# подобраны так, чтобы сумма матрицы после ренормировки оставалась 1.0.
+DC_RHO_FOOTBALL = -0.05
+DC_RHO_HOCKEY = -0.03
+_DC_RHO_LIMIT = 0.15
+
+
+def _dixon_coles_tau(home_rate, away_rate, rho):
+    """Классические коэффициенты поправки для счётов 0:0, 1:0, 0:1, 1:1."""
+    return {
+        (0, 0): 1.0 - home_rate * away_rate * rho,
+        (1, 0): 1.0 + away_rate * rho,
+        (0, 1): 1.0 + home_rate * rho,
+        (1, 1): 1.0 - rho,
+    }
+
+
+def _apply_dixon_coles(matrix, home_rate, away_rate, rho):
+    """Поправка Диксона–Коулза с ренормализацией суммы в 1.0.
+
+    При слишком сильном rho (неотрицательные множители невозможны)
+    rho уменьшается вдвое; если и это не помогает, матрица
+    возвращается без изменений — никаких выдуманных вероятностей.
+    """
+    if not matrix or rho == 0.0:
+        return matrix
+    rho = max(-_DC_RHO_LIMIT, min(_DC_RHO_LIMIT, rho))
+    tau = None
+    for _ in range(8):
+        tau = _dixon_coles_tau(home_rate, away_rate, rho)
+        if all(factor > 0.0 for factor in tau.values()):
+            break
+        rho /= 2.0
+    else:
+        return matrix
+    adjusted = [list(row) for row in matrix]
+    for (home_score, away_score), factor in tau.items():
+        cell = adjusted[home_score][away_score] * factor
+        adjusted[home_score][away_score] = max(0.0, cell)
+    total = sum(sum(row) for row in adjusted)
+    if total <= 0:
+        return matrix
+    return [[probability / total for probability in row] for row in adjusted]
+
+
 def get_score_probability_matrix(
     sport, home_team, away_team, league_name=None
 ):
@@ -947,6 +994,12 @@ def get_score_probability_matrix(
         for goals in range(MAX_GOALS + 1)
     ]
     matrix = _score_matrix(home_distribution, away_distribution)
+    if sport in {"football", "hockey"}:
+        # Поправка Диксона–Коулза только для модельных голов
+        # (футбол, хоккей): баскетбол/теннис идут через нормальное
+        # распределение и возвращаются выше.
+        rho = DC_RHO_FOOTBALL if sport == "football" else DC_RHO_HOCKEY
+        matrix = _apply_dixon_coles(matrix, home_rate, away_rate, rho)
     total_probability = sum(sum(row) for row in matrix)
     if total_probability <= 0:
         return None
@@ -1850,6 +1903,7 @@ def analyze_match(
             "market_line": line,
             "selection": selection,
             "odds": quote["odds"],
+            "opening_odds": quote.get("opening_odds"),
             "best_odds": best_odds_map.get(
                 (market_type, line, selection), (quote["odds"], None)
             )[0],

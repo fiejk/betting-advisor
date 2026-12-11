@@ -4645,12 +4645,65 @@ class BettingAdvisorApp(ctk.CTk):
             if favorite_warning:
                 status_text += f"  ·  {favorite_warning}"
             self.status_label.configure(text=status_text)
+            if status == "success":
+                # Toast о новых сигналах «● СТАВИТЬ» — только по
+                # финальному расчёту (partial может не иметь части линии).
+                self._toast_new_signals()
 
         self._render_source_health()
         if status != "partial":
             self._stop_loading_pulse()
             self._load_active = False
             self._apply_refresh_cooldown()
+
+    def _collect_current_signal_keys(self):
+        """Ключи всех текущих сигналов «● СТАВИТЬ» из event_cards."""
+        keys = set()
+        for event_key, card in (self.event_cards or {}).items():
+            for market in card.get("markets") or []:
+                verdict = market.get("verdict") or ""
+                if "СТАВИТЬ" not in verdict.upper():
+                    continue
+                keys.add((
+                    event_key, market.get("market_type"),
+                    market.get("market_line"), market.get("selection"),
+                ))
+        return keys
+
+    def _toast_new_signals(self):
+        """Toast-уведомления о сигналах, появившихся после обновления."""
+        try:
+            current = self._collect_current_signal_keys()
+            previous = self.__dict__.get("_previous_signal_keys")
+            self._previous_signal_keys = current
+            if previous is None:
+                # Первый запуск: фиксируем базу, ничего не всплывает.
+                return
+            new_keys = sorted(current - previous)[:3]
+            offset_y = 0
+            for key in new_keys:
+                card = self.event_cards.get(key[0])
+                if card is None:
+                    continue
+                ui_animations.SignalToast(
+                    self,
+                    "● Новый сигнал СТАВИТЬ",
+                    (
+                        f"{card.get('home_team')} — "
+                        f"{card.get('away_team')}"
+                    ),
+                    on_click=lambda event_key=key[0]: (
+                        self._open_event_card(event_key)
+                    ),
+                    bg=self._hex_theme("card"),
+                    fg=self._hex_theme("text"),
+                    accent=self._hex_theme("accent"),
+                    offset_y=offset_y,
+                )
+                offset_y += 90
+        except Exception:
+            # Уведомление не должно ломать обновление линии.
+            logger.exception("Non-fatal: signal toast failed")
 
     def _render_rows(self):
         if getattr(self, "_hovered_tree_item", None):

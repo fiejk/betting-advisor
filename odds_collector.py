@@ -125,6 +125,22 @@ def _sofa_event_start(event):
 # процесса: после полной блокировки источник не долбится повторно.
 _sofa_blocked_session = False
 
+# Sofascore по умолчанию отключён: его антибот-фильтр стабильно
+# отвечает HTTP 403, и каждый цикл обновления тратил время на заведомо
+# пустые запросы. Источник остаётся в коде — его можно включить явно
+# (когда блокировка снимется) вызовом set_sofascore_enabled(True).
+_sofascore_enabled = False
+
+
+def set_sofascore_enabled(enabled):
+    """Включить/выключить запросы к Sofascore (по умолчанию выключен)."""
+    global _sofascore_enabled
+    _sofascore_enabled = bool(enabled)
+
+
+def is_sofascore_enabled():
+    return _sofascore_enabled
+
 
 def fetch_sofa_tennis_events(days_ahead=SOFA_TENNIS_DAYS_AHEAD,
                              refreshed_at=None, session=None):
@@ -284,13 +300,19 @@ def _build_tennis_provider_schedule_rows(matches, refreshed_at):
     return rows
 
 
-def _build_tennis_provider_odds_rows(matches, refreshed_at):
-    """Котировки Tennis Explorer (aggregator-линия) в формате current_odds.
+def _build_tennis_provider_odds_rows(
+    matches, refreshed_at, source_name=None, source_title=None,
+):
+    """Котировки теннисного aggregator-источника в формате current_odds.
 
     Это реальные отображаемые коэффициенты страницы, но без указания
     конторы — поэтому честная подпись источника, а не выдуманный
     букмекер. Линия moneyline: selection home/away, линия 0.0.
+    По умолчанию — Tennis Explorer; BetExplorer передаёт свои
+    source_name/source_title.
     """
+    source_name = source_name or tennis_provider.SOURCE_NAME
+    source_title = source_title or tennis_provider.SOURCE_TITLE
     rows = []
     for match in matches or []:
         home_price = match.get("odds_home")
@@ -307,8 +329,8 @@ def _build_tennis_provider_odds_rows(matches, refreshed_at):
                 match["match_date"],
                 match["home_team"],
                 match["away_team"],
-                tennis_provider.SOURCE_NAME,
-                tennis_provider.SOURCE_TITLE,
+                source_name,
+                source_title,
                 "moneyline",
                 0.0,
                 selection,
@@ -858,33 +880,45 @@ def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None,
                 note="расписание не получено",
             )
 
-        # Sofascore остаётся в цепочке (совместимость): при 403 он
-        # тихо вернёт пустой список и не сломает сбор.
-        report("Теннис: Sofascore…")
-        try:
-            sofa_rows = _build_sofa_tennis_rows(
-                fetch_sofa_tennis_events(refreshed_at=refreshed_at),
-                refreshed_at,
-            )
-            if sofa_rows:
-                source_health.record(
-                    source_health.SOFASCORE,
-                    ok=True,
-                    events_fetched=len(sofa_rows),
+        # Sofascore по умолчанию отключён (стабильный HTTP 403): без
+        # явного включения запросы не делаются, а панель здоровья
+        # показывает честную причину, а не «пустое расписание».
+        sofa_rows = []
+        if is_sofascore_enabled():
+            report("Теннис: Sofascore…")
+            try:
+                sofa_rows = _build_sofa_tennis_rows(
+                    fetch_sofa_tennis_events(refreshed_at=refreshed_at),
+                    refreshed_at,
                 )
-            else:
+                if sofa_rows:
+                    source_health.record(
+                        source_health.SOFASCORE,
+                        ok=True,
+                        events_fetched=len(sofa_rows),
+                    )
+                else:
+                    source_health.record(
+                        source_health.SOFASCORE,
+                        ok=False,
+                        note="расписание пустое или доступ заблокирован",
+                    )
+            except Exception:
+                # The supplemental feed must never break the ESPN run.
+                logger.exception(
+                    "Sofascore tennis schedule supplement failed"
+                )
                 source_health.record(
                     source_health.SOFASCORE,
                     ok=False,
-                    note="расписание пустое или доступ заблокирован",
+                    note="ошибка запроса к Sofascore",
                 )
-        except Exception:
-            # The supplemental feed must never break the ESPN run.
-            logger.exception("Sofascore tennis schedule supplement failed")
+        else:
+            report("Теннис: Sofascore отключён…")
             source_health.record(
                 source_health.SOFASCORE,
                 ok=False,
-                note="ошибка запроса к Sofascore",
+                note="отключён по умолчанию (403)",
             )
         if sofa_rows:
             schedule_rows = schedule_rows + merge_sofa_tennis_rows(
@@ -906,6 +940,51 @@ def fetch_and_save_upcoming_odds(days_ahead=DEFAULT_DAYS_AHEAD, league=None,
         odds_rows.extend(_build_tennis_provider_odds_rows(
             kept_matches, refreshed_at
         ))
+
+        # Резервный источник: если Tennis Explorer не дал расписание,
+        # пробуем BetExplorer (страховка на переезд TE, без API-ключа).
+        if not te_matches:
+            report("Теннис: BetExplorer (резерв)…")
+            try:
+                be_matches = tennis_provider.fetch_betexplorer_tennis(
+                    "schedule"
+                )
+            except Exception:
+                logger.exception("BetExplorer schedule fetch failed")
+                be_matches = []
+            be_schedule_rows = _build_tennis_provider_schedule_rows(
+                be_matches, refreshed_at
+            )
+            if be_matches:
+                source_health.record(
+                    source_health.BETEXPLORER,
+                    ok=True,
+                    http_status=200,
+                    events_fetched=len(be_matches),
+                    matches_saved=len(be_schedule_rows),
+                )
+            else:
+                source_health.record(
+                    source_health.BETEXPLORER,
+                    ok=False,
+                    note="резервное расписание не получено",
+                )
+            schedule_rows = schedule_rows + merge_sofa_tennis_rows(
+                schedule_rows, be_schedule_rows
+            )
+            be_kept_ids = {
+                row[0] for row in schedule_rows if row[1] == "tennis"
+            }
+            be_kept_matches = [
+                match for match in be_matches
+                if match["external_event_id"] in be_kept_ids
+            ]
+            odds_rows.extend(_build_tennis_provider_odds_rows(
+                be_kept_matches,
+                refreshed_at,
+                source_name=tennis_provider.SOURCE_NAME_BETEXPLORER,
+                source_title=tennis_provider.SOURCE_TITLE_BETEXPLORER,
+            ))
 
     # Диагностика UFC: расписание есть, линии ещё нет — это не
     # ошибка источника, а ожидание публикации коэффициентов.

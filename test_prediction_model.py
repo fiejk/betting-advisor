@@ -351,8 +351,28 @@ class PredictionModelTests(unittest.TestCase):
         self.assertIsNotNone(matrix)
         expected_home_rate = 1.75 * 1.55 / 1.5
         expected_away_rate = 1.1 * 1.1 / 1.2
-        self.assertAlmostEqual(matrix[1][0] / matrix[0][0], expected_home_rate)
-        self.assertAlmostEqual(matrix[0][1] / matrix[0][0], expected_away_rate)
+        # С v6.2.0 матрица включает поправку Диксона–Коулза, поэтому
+        # эталон строится из тех же пуассоновских распределений и
+        # проходит через ту же поправку.
+        base = predictor._score_matrix(
+            [
+                math.exp(-expected_home_rate) * expected_home_rate ** goals
+                / math.factorial(goals)
+                for goals in range(predictor.MAX_GOALS + 1)
+            ],
+            [
+                math.exp(-expected_away_rate) * expected_away_rate ** goals
+                / math.factorial(goals)
+                for goals in range(predictor.MAX_GOALS + 1)
+            ],
+        )
+        expected = predictor._apply_dixon_coles(
+            base, expected_home_rate, expected_away_rate,
+            predictor.DC_RHO_FOOTBALL,
+        )
+        self.assertAlmostEqual(matrix[0][0], expected[0][0])
+        self.assertAlmostEqual(matrix[1][0], expected[1][0])
+        self.assertAlmostEqual(matrix[0][1], expected[0][1])
         self.assertAlmostEqual(sum(map(sum, matrix)), 1.0)
 
     def test_calculate_ev_returns_none_for_invalid_inputs(self):
@@ -1255,6 +1275,13 @@ class ESPNCollectorTests(unittest.TestCase):
             patch.object(
                 odds_collector.tennis_provider,
                 "fetch_tennis_explorer_matches",
+                return_value=[],
+            ),
+            patch.object(
+                odds_collector.tennis_provider,
+                # Резервный источник v6.2.0 открывает свою сессию;
+                # тест считает только ESPN-воркеры.
+                "fetch_betexplorer_tennis",
                 return_value=[],
             ),
             patch.object(
@@ -2234,6 +2261,10 @@ class SofaTennisScheduleTests(unittest.TestCase):
             "Coco Gauff", "Aryna Sabalenka", None, None, self.REFRESHED_AT,
         )
         saved_rows = []
+        # Sofascore в v6.2.0 отключён по умолчанию (HTTP 403) — тест
+        # явным образом включает его и восстанавливает состояние.
+        odds_collector.set_sofascore_enabled(True)
+        self.addCleanup(odds_collector.set_sofascore_enabled, False)
 
         with (
             patch.object(
@@ -5242,7 +5273,7 @@ class SchemaMigrationTests(unittest.TestCase):
                 version = connection.execute(
                     "SELECT MAX(version) FROM schema_version"
                 ).fetchone()[0]
-                self.assertEqual(version, 12)
+                self.assertEqual(version, 13)
             finally:
                 connection.close()
 
@@ -6546,7 +6577,7 @@ class MigrationV8Tests(unittest.TestCase):
             self.assertIn("market_prob", columns)
             self.assertIn("closing_odds", columns)
             self.assertIn("model_version", columns)
-            self.assertEqual(version, 12)
+            self.assertEqual(version, 13)
 
     def test_v7_database_migrates_without_losing_rows(self):
         with TemporaryDirectory() as tmp:
@@ -6623,7 +6654,7 @@ class MigrationV8Tests(unittest.TestCase):
                     columns,
                 )
                 self.assertEqual(kept, [(2.0, 0.6, "won")])
-                self.assertEqual(version, 12)
+                self.assertEqual(version, 13)
             finally:
                 os.environ.pop("BETTING_ADVISOR_DB", None)
                 database.close_connection_pool()
@@ -6646,7 +6677,7 @@ class MigrationV8Tests(unittest.TestCase):
                 "model_prob": 0.57,
                 "raw_model_prob": 0.55,
                 "market_prob": 0.58,
-                "model_version": "market-aware-ensemble-6.0.0",
+                "model_version": "market-aware-ensemble-6.2.0",
                 "ev": 0.083,
                 "verdict": "✅ СТАВИТЬ",
             }])
@@ -6661,7 +6692,7 @@ class MigrationV8Tests(unittest.TestCase):
                 conn.close()
             self.assertEqual(
                 row,
-                (0.55, 0.58, "market-aware-ensemble-6.0.0", None),
+                (0.55, 0.58, "market-aware-ensemble-6.2.0", None),
             )
 
     def test_update_closing_odds_updates_only_pending_future_predictions(
@@ -6684,7 +6715,7 @@ class MigrationV8Tests(unittest.TestCase):
                 "model_prob": 0.57,
                 "raw_model_prob": 0.55,
                 "market_prob": 0.58,
-                "model_version": "market-aware-ensemble-6.0.0",
+                "model_version": "market-aware-ensemble-6.2.0",
                 "ev": 0.083,
                 "verdict": "✅ СТАВИТЬ",
             }
@@ -6817,7 +6848,7 @@ class BacktestSplitTests(unittest.TestCase):
                 "raw_model_prob": 0.5,
                 "market_prob": 0.5,
                 "closing_odds": None,
-                "model_version": "market-aware-ensemble-6.0.0",
+                "model_version": "market-aware-ensemble-6.2.0",
                 "market_type": "moneyline",
                 "sport": "football",
             }
@@ -7671,7 +7702,7 @@ class GuiLoadCompletionTests(unittest.TestCase):
             )
             self.assertEqual(
                 {c["model_version"] for c in candidates},
-                {"market-aware-ensemble-6.0.0"},
+                {"market-aware-ensemble-6.2.0"},
             )
             # Запись в БД с версией модели проходит без ошибок.
             self.assertEqual(
@@ -7681,7 +7712,7 @@ class GuiLoadCompletionTests(unittest.TestCase):
 
     def test_gui_imports_model_version_from_predictor(self):
         self.assertEqual(
-            gui.MODEL_VERSION, "market-aware-ensemble-6.0.0"
+            gui.MODEL_VERSION, "market-aware-ensemble-6.2.0"
         )
         self.assertIs(gui.MODEL_VERSION, predictor.MODEL_VERSION)
 

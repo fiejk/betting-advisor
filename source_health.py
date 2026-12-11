@@ -19,6 +19,7 @@ ESPN = "espn"
 ESPN_TENNIS = "espn-tennis"
 TENNIS_EXPLORER = "tennisexplorer"
 SOFASCORE = "sofascore"
+BETEXPLORER = "betexplorer"
 UFC_ODDS = "ufc-odds"
 DATABASE = "db"
 
@@ -28,6 +29,7 @@ SOURCE_TITLES = (
     ("ESPN Теннис", ESPN_TENNIS),
     ("Tennis Explorer", TENNIS_EXPLORER),
     ("Sofascore", SOFASCORE),
+    ("BetExplorer (резерв)", BETEXPLORER),
     ("UFC коэффициенты", UFC_ODDS),
     ("БД", DATABASE),
 )

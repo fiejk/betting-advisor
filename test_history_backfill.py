@@ -176,7 +176,7 @@ class RecentHistoryLookupTests(unittest.TestCase):
                     cur.execute(
                         "SELECT MAX(version) AS version FROM schema_version"
                     )
-                    self.assertEqual(cur.fetchone()["version"], 12)
+                    self.assertEqual(cur.fetchone()["version"], 13)
             finally:
                 connection.close()
 

@@ -10,3 +10,6 @@ __pycache__/
 # PyInstaller build output
 build/
 dist/
+
+# Временные диагностические скрипты
+check_*.py

@@ -50,6 +50,32 @@ def _best_odds_suffix(market, odds):
     )
 
 
+_ODDS_MOVE_THRESHOLD = 0.02
+
+
+def _movement_suffix(market, odds):
+    """Hint about line movement since the first collected odds.
+
+    «линия: 2.15 → 1.88 ↓» при падении кэфа и «↑» при росте; None,
+    пока opening_odds не записан или движение меньше 2%.
+    """
+    opening = market.get("opening_odds")
+    if odds is None or opening is None:
+        return None
+    try:
+        opening = float(opening)
+        odds = float(odds)
+    except (TypeError, ValueError):
+        return None
+    if opening <= 1.0 or odds <= 1.0:
+        return None
+    change = odds / opening - 1.0
+    if abs(change) < _ODDS_MOVE_THRESHOLD:
+        return None
+    arrow = "↓" if change < 0 else "↑"
+    return f"  ·  линия: {opening:.2f} → {odds:.2f} {arrow}"
+
+
 class _CollapsibleSection(ctk.CTkFrame):
     """Компактный сворачиваемый раздел карточки (клик по заголовку).
 
@@ -1809,6 +1835,9 @@ class EventCardView:
                 suffix = _best_odds_suffix(market, odds)
                 if suffix:
                     outcome_text = f"{outcome_text}{suffix}"
+                movement = _movement_suffix(market, odds)
+                if movement:
+                    outcome_text = f"{outcome_text}{movement}"
                 values = (
                     outcome_text,
                     f"{odds:.2f}" if odds is not None else "—",
