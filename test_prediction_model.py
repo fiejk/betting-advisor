@@ -6,7 +6,6 @@ import logging.handlers
 import source_health
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
-import json
 from pathlib import Path
 import queue
 from threading import Barrier, BrokenBarrierError, Event, Lock
@@ -285,7 +284,6 @@ class AppIconPngTests(unittest.TestCase):
         self.assertEqual((width, height), (256, 256))
 
     def test_encode_png_roundtrip(self):
-        import struct
         import zlib
         make_app_icon = self._load_make_app_icon()
         size = 8
@@ -3830,7 +3828,7 @@ class TeamRecentAndH2HTests(unittest.TestCase):
 
 class DatabaseConnectionTests(unittest.TestCase):
     def test_file_connections_use_wal_journaling(self):
-        with _temp_database() as db_path:
+        with _temp_database():
             connection = database.get_connection()
             try:
                 mode = connection.execute(

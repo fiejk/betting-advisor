@@ -15,7 +15,6 @@
 """
 import math
 
-import backtest_metrics
 import calibration
 import model_evaluator
 

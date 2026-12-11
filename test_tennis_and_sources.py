@@ -152,7 +152,6 @@ class TennisProviderParserTests(unittest.TestCase):
         )
 
     def test_dedupe_ignores_player_order_and_case(self):
-        day = self.DAY
         base = dict(
             external_event_id="te-1",
             league="ATP",

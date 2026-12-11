@@ -2215,7 +2215,6 @@ class BettingAdvisorApp(ctk.CTk):
         width = max(int(canvas.winfo_width() or 900), 200)
         height = max(int(canvas.winfo_height() or 220), 100)
         canvas.configure(width=width, height=height)
-        colors = self.theme_colors
         accent = _theme_color("accent", self.active_theme)
         muted = _theme_color("muted", self.active_theme)
         if not equity:
@@ -4527,15 +4526,14 @@ class BettingAdvisorApp(ctk.CTk):
             if self._load_cancelled():
                 return
             try:
-                analysis_saved = save_analysis_candidates(analysis_candidates)
+                save_analysis_candidates(analysis_candidates)
             except Exception as exc:
                 logger.exception("Non-fatal: analysis log save failed")
-                analysis_saved = None
                 warnings.append(f"Журнал анализа: {exc}")
             for sport in SPORT_CODES:
                 try:
                     settle_analysis_log(sport)
-                except Exception as exc:
+                except Exception:
                     logger.exception(
                         "Non-fatal: analysis settlement failed for %s", sport,
                     )
